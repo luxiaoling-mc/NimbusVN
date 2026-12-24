@@ -1208,7 +1208,7 @@ public class MainActivity extends AppCompatActivity {
         button_checkupdate.setOnClickListener(view -> {
             Intent intent = new Intent();
             intent.setAction("android.intent.action.VIEW");
-            intent.setData(Uri.parse("https://github.com/krkr/krkr"));
+            intent.setData(Uri.parse("https://github.com/luxiaoling-mc/NimbusVN"));
             startActivity(intent);
         });
 
