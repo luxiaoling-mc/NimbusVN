@@ -48,7 +48,9 @@ DirPaths& DirPaths::operator =( const DirPaths &dp )
 
 void DirPaths::set( const DirPaths &dp )
 {
-    memcpy(this, &dp, sizeof(DirPaths));
+    num_paths = dp.num_paths;
+    paths = dp.paths;
+    all_paths = dp.all_paths;
     if (paths != NULL) {
         char **old_paths = paths;
         paths = new char*[num_paths + 1];

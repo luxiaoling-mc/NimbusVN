@@ -24,7 +24,8 @@ std::string os_name() {
         auto RtlGetVersion =
             reinterpret_cast<RtlGetVersionPtr>(GetProcAddress(hMod, "RtlGetVersion"));
         if (RtlGetVersion) {
-            RTL_OSVERSIONINFOW osvi = {sizeof(osvi)};
+            RTL_OSVERSIONINFOW osvi{};
+            osvi.dwOSVersionInfoSize = sizeof(osvi);
             if (RtlGetVersion(&osvi) == 0) {
                 if (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 22000)
                     return "Windows 11";
@@ -60,11 +61,21 @@ std::string os_name() {
         }
     }
 
-    OSVERSIONINFOW osvi = {sizeof(osvi)};
+    OSVERSIONINFOW osvi{};
+    osvi.dwOSVersionInfoSize = sizeof(osvi);
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4996)
+#endif
     const BOOL ok = GetVersionExW(&osvi);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(_MSC_VER)
 #pragma warning(pop)
+#endif
     if (ok) {
         if (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 22000)
             return "Windows 11";

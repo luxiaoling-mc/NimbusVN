@@ -34,9 +34,9 @@ namespace {
 #endif
 
 #ifdef NIMBUS_CPU_ARCH_X86
-void get_cpuid(int leaf, int subleaf, unsigned int regs[4]) {
+void get_cpuid(unsigned int leaf, unsigned int subleaf, unsigned int regs[4]) {
 #if defined(_MSC_VER) || defined(_MSC_EXTENSIONS)
-    __cpuidex(reinterpret_cast<int*>(regs), leaf, subleaf);
+    __cpuidex(reinterpret_cast<int*>(regs), static_cast<int>(leaf), static_cast<int>(subleaf));
 #elif defined(__GNUC__) || defined(__clang__)
     unsigned int eax, ebx, ecx, edx;
     __cpuid_count(leaf, subleaf, eax, ebx, ecx, edx);
@@ -61,9 +61,9 @@ void detect_vendor_and_brand(uint32_t& type, char vendor[16], char name[64]) {
     std::memcpy(vendor + 8, &regs[2], 4);
     vendor[12] = '\0';
 
-    for (int leaf = 0x80000002; leaf <= 0x80000004; ++leaf) {
+    for (unsigned int leaf = 0x80000002u; leaf <= 0x80000004u; ++leaf) {
         get_cpuid(leaf, 0, regs);
-        std::memcpy(name + (leaf - 0x80000002) * 16, regs, 16);
+        std::memcpy(name + (leaf - 0x80000002u) * 16, regs, 16);
     }
     name[63] = '\0';
     for (int i = 63; i >= 0; --i) {

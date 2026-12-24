@@ -1496,6 +1496,7 @@ bool EmoteEngine::getControlVariable(const std::string& name, float& value) cons
 
 void EmoteEngine::updateEyeControl(float tick, bool isMain)
 {
+    (void)isMain;
     for (auto& eye : eyes)
     {
         const auto key = controlKey(eye.label);
@@ -1548,6 +1549,7 @@ void EmoteEngine::startTimeline(float tick, const std::string& name, int flags)
 
 void EmoteEngine::stopTimeline(const std::string& name, bool isMain)
 {
+    (void)isMain;
     const auto key = controlKey(name);
     currTimeline.erase(std::remove_if(currTimeline.begin(), currTimeline.end(),
         [&](const PlayingTimeline& playing) { return key.empty() || controlKey(playing.timeline->label) == key; }),
@@ -1556,6 +1558,7 @@ void EmoteEngine::stopTimeline(const std::string& name, bool isMain)
 
 bool EmoteEngine::checkTimline(const std::string& name, bool& result, bool isMain)
 {
+    (void)isMain;
     result = false;
     const auto key = controlKey(name);
     for (const auto& playing : currTimeline)
@@ -1575,6 +1578,7 @@ void EmoteEngine::blendTimeline(const std::string& name, double ratio, double ti
 
 void EmoteEngine::updateTimelineControl(float tick, bool isMain)
 {
+    (void)isMain;
     for (auto it = variableTweens.begin(); it != variableTweens.end();)
     {
         baseVariables[it->first] = it->second.value(tick);

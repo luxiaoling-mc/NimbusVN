@@ -197,7 +197,7 @@ int ONScripterLabel::loadSaveFile( int no, bool input_flag )
         //fprintf( stderr, "can't open save file %s\n", filename );
         return -1;
     }
-    fprintf(stderr, "ons: loadgame slot %d <- %s (%d bytes)\n",
+    fprintf(stderr, "ons: loadgame slot %d <- %s (%zu bytes)\n",
             no, filename, file_io_buf_len);
 
     char *str = NULL;
@@ -597,7 +597,7 @@ int ONScripterLabel::saveSaveFile( int no, const char *savestr, bool no_error )
         if (saveFileIOBuf( filename, 0, savestr )){
             return -1;
         }
-        fprintf(stderr, "ons: savegame slot %d -> %s (%d bytes)\n",
+        fprintf(stderr, "ons: savegame slot %d -> %s (%zu bytes)\n",
                 no, filename, save_data_len);
 
         size_t magic_len = strlen(SAVEFILE_MAGIC_NUMBER)+2;

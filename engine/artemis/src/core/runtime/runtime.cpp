@@ -2454,7 +2454,6 @@ GameRuntime::RuntimeState::PressDecision GameRuntime::RuntimeState::process_poin
     // （d.press / 停驻放行），不能吞掉层上的按钮点击。见 runtime_input.h 约定 2/3。
     const bool layer_press = input_state_.left_pressed();
     const bool left_down_edge = layer_press && !input_state_.left_masked();
-    const bool left_released = input_state_.left_released();
     const bool enter_space = input_state_.is_pressed(kKeyEnter) ||
                              input_state_.is_pressed(kKeySpace);
     // 一次物理按下 = 一张只能被认领一次的票（层/脚本二选一）。

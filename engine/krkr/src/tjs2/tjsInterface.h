@@ -305,6 +305,7 @@ public:
 class iTJSNativeInstance
 {
 public:
+    virtual ~iTJSNativeInstance() = default;
     virtual tjs_error Construct(tjs_int numparams, tTJSVariant** param, iTJSDispatch2* tjs_obj) = 0;
     // TJS constructor
     virtual void Invalidate() = 0;

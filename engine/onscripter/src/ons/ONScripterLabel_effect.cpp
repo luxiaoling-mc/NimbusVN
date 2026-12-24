@@ -522,8 +522,10 @@ bool ONScripterLabel::doEffect( EffectLink *effect, bool clear_dirty_region )
 }
 
 // TODO: Remove when GCC bug is resolved: https://gcc.gnu.org/bugzilla/show_bug.cgi?id=110091
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdangling-pointer="
+#endif
 void ONScripterLabel::drawEffect(Rect *dst_rect, Rect *src_rect, Bitmap *surface)
 {
     Rect clipped_rect;
@@ -537,7 +539,9 @@ void ONScripterLabel::drawEffect(Rect *dst_rect, Rect *src_rect, Bitmap *surface
 
     accumulation_surface->blit(*surface, src_rect, dst_rect);
 }
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
+#endif
 
 void ONScripterLabel::generateMosaic( Bitmap *src_surface, int level )
 {
