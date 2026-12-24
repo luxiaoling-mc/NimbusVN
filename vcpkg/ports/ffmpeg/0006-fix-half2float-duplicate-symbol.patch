@@ -1,0 +1,36 @@
+﻿diff --git a/libswscale/half2float.c b/libswscale/half2float.c
+index 1b023f9..9600e23 100644
+--- a/libswscale/half2float.c
++++ b/libswscale/half2float.c
+@@ -16,4 +16,5 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#define ff_init_half2float_tables ff_init_half2float_tables_swscale
+ #include "libavutil/half2float.c"
+diff --git a/libswscale/slice.c b/libswscale/slice.c
+index db1c696..5e8f4b7 100644
+--- a/libswscale/slice.c
++++ b/libswscale/slice.c
+@@ -286,7 +286,7 @@ int ff_init_filters(SwsContext * c)
+         c->h2f_tables = av_malloc(sizeof(*c->h2f_tables));
+         if (!c->h2f_tables)
+             return AVERROR(ENOMEM);
+-        ff_init_half2float_tables(c->h2f_tables);
++        ff_init_half2float_tables_swscale(c->h2f_tables);
+         c->input_opaque = c->h2f_tables;
+     }
+ 
+diff --git a/libswscale/swscale_internal.h b/libswscale/swscale_internal.h
+index abeebbb..8e3f26e 100644
+--- a/libswscale/swscale_internal.h
++++ b/libswscale/swscale_internal.h
+@@ -37,6 +37,8 @@
+ #include "libavutil/ppc/util_altivec.h"
+ #include "libavutil/half2float.h"
+ 
++void ff_init_half2float_tables_swscale(Half2FloatTables *t);
++
+ #define STR(s) AV_TOSTRING(s) // AV_STRINGIFY is too long
+ 
+ #define YUVRGB_TABLE_HEADROOM 512
