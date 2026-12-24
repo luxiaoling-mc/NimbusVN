@@ -1827,7 +1827,7 @@ int ScriptHandler::readScript( DirPaths &path )
         fp = fopen(script_path, "game.id", "rb"); //Mion: search only the script path
         if (fp) {
             size_t line_size = 0;
-            char c;
+            int c;
             do {
                 c = fgetc(fp);
                 ++line_size;

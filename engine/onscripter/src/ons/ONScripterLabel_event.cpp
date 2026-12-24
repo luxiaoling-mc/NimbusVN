@@ -321,7 +321,7 @@ void ONScripterLabel::advancePhase( int count )
 
 void ONScripterLabel::advanceAnimPhase( int count )
 {
-    if ( anim_timer_id == NULL ){
+    if ( anim_timer_id == 0 ){
         resetRemainingTime(count);
         anim_timer_id = ons::add_timer( count, animCallback, NULL );
     }
@@ -337,7 +337,7 @@ void ONScripterLabel::forceResetAnimTimer()
 
 void ONScripterLabel::waitEventSub(int count)
 {
-    if (break_id != NULL){ // already in wait queue
+    if (break_id != 0){ // already in wait queue
         return;
     }
 
@@ -1319,7 +1319,7 @@ void ONScripterLabel::animEvent( void )
         int duration = proceedAnimation();
 
         if ( duration >= 0 ){
-            if (anim_timer_id == NULL)
+            if (anim_timer_id == 0)
                 flush(refreshMode() | (draw_cursor_flag?REFRESH_CURSOR_MODE:0));
             advanceAnimPhase( duration );
         }
