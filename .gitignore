@@ -1,0 +1,26 @@
+# build target
+.idea/
+.vscode/
+.vs/
+.gradle/
+.act/
+.qtcreator/
+
+local.properties
+
+java_pid*.hprof
+.DS_Store
+*.pdb
+
+.cxx/
+.hvigor/
+out/
+build/
+# ohos
+platform/ohos/entry/src/main/resources/rawfile/
+platform/ohos/entry/oh_modules/
+platform/ohos/entry/build/
+platform/ohos/.hvigor/
+platform/ohos/.idea/
+# ohos package manager
+platform/ohos/oh_modules/

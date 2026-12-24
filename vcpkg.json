@@ -1,0 +1,59 @@
+{
+    "name": "nimbus-vn",
+    "version-string": "0.1.0",
+    "description": "Multi-engine build tree: krkr (XP3/TJS) + artemis (PFS/Artemis) + onscripter (ONS/NScripter)",
+    "dependencies": [
+        "oniguruma",
+        "zlib",
+        {
+            "name" : "ffmpeg",
+            "platform": "!emscripten"
+        },
+        "libpng",
+        "libwebp",
+        "libjpeg-turbo",
+        "libvorbis",
+        "libtheora",
+        "bzip2",
+        "opusfile",
+        "freetype",
+        "plutovg",
+
+        {
+            "name": "sdl3",
+            "features": ["vulkan"],
+            "platform": "!ios & !osx"
+        },
+        {
+            "name": "sdl3",
+            "platform": "ios | osx"
+        },
+        "sdl3-ttf",
+        {
+            "name": "glad",
+            "features": ["loader"],
+            "platform": "windows | linux | osx"
+        },
+        {
+            "name": "glad",
+            "features": ["egl", "loader"],
+            "platform": "android | emscripten | ios"
+        },
+        {
+            "name": "vulkan",
+            "platform": "windows | android"
+        },
+        {
+            "name": "vulkan-headers",
+            "platform": "linux"
+        }
+    ],
+    "builtin-baseline": "8e8dfb4ba483886936ded5ca201b500b8d8b0096",
+    "overrides": [
+        {
+            "name": "ffmpeg",
+            "version": "6.1.1",
+            "port-version": 12
+        }
+    ]
+}

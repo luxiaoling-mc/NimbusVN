@@ -1,0 +1,469 @@
+#include "D3DEmotePlayer.h"
+
+#include "emoteplayer/emoteplayerclass.h"
+#include "Platform.h"
+#include "TVPDebug.h"
+#include "TVPStorage.h"
+
+#include <algorithm>
+#include <set>
+#include <vector>
+
+//---------------------------------------------------------------------------
+// D3DEmotePlayer 实现
+//---------------------------------------------------------------------------
+namespace drawdevice
+{
+
+// emoteplayer::ResourceManager 与 EmotePlayer 的包装（避免头文件耦合）。
+// ResourceManager 全局共享以支持不同 emote 文件之间互相引用 source/motion；
+// PlayerImpl 记录本播放器实际 load 过的文件，析构时逐个释放引用计数，
+// 引用归零的 file 会从 ResourceManager 的 source/motion 索引中移除，避免下次同名冲突。
+class PlayerImpl
+{
+public:
+    emoteplayer::ResourceManager* RM = nullptr;
+    emoteplayer::EmotePlayer* Player = nullptr;
+    emoteplayer::EmoteHitFrame HitFrame;
+
+    PlayerImpl()
+    {
+        RM = new emoteplayer::ResourceManager(nullptr, 0);
+        Player = new emoteplayer::EmotePlayer(RM);
+    }
+    PlayerImpl(emoteplayer::ResourceManager* shared)
+    {
+        RM = shared;
+        RM->AddRef();
+        Player = new emoteplayer::EmotePlayer(RM);
+    }
+    ~PlayerImpl()
+    {
+        Player->Release();
+        Player = nullptr;
+        RM->Release();
+        RM = nullptr;
+    }
+};
+
+D3DEmotePlayer::D3DEmotePlayer(iTJSDispatch2* d3dlayer)
+{
+    Layer = ncbInstanceAdaptor<D3DLayer>::GetNativeInstance(d3dlayer);
+    if (Layer)
+    {
+        Device = Layer->Device;
+        Layer->AddEmotePlayer(this);
+    }
+    // 每实例独立动画状态机；资源缓存/跨文件索引由共享 ResourceManager 管理
+    Impl = new PlayerImpl();
+}
+
+D3DEmotePlayer::D3DEmotePlayer(iTJSDispatch2* d3dlayer, emoteplayer::ResourceManager* sharedRM)
+{
+    Layer = ncbInstanceAdaptor<D3DLayer>::GetNativeInstance(d3dlayer);
+    if (Layer)
+    {
+        Device = Layer->Device;
+        Layer->AddEmotePlayer(this);
+    }
+    Impl = sharedRM ? new PlayerImpl(sharedRM) : new PlayerImpl();
+}
+
+D3DEmotePlayer::~D3DEmotePlayer()
+{
+    if (Layer)
+        Layer->RemoveEmotePlayer(this);
+    Layer = nullptr;
+    Device = nullptr;
+    delete Impl;
+    Impl = nullptr;
+}
+
+void D3DEmotePlayer::OnLayerDestroyed()
+{
+    Layer = nullptr;
+    Device = nullptr;
+}
+
+tjs_error D3DEmotePlayer::load(tTJSVariant* result,
+                          tjs_int numparams,
+                          tTJSVariant** param,
+                          D3DEmotePlayer* objthis)
+{
+    if (!objthis || !objthis->Impl || !objthis->Impl->Player || !objthis->Impl->RM ||
+        !objthis->Device || !objthis->Device->GetBackend())
+        return TJS_S_OK;
+    ttstr tmpname;
+    for (int i = 0; i < numparams; i++)
+    {
+        tmpname = *param[i];
+        objthis->Impl->RM->load(tmpname);
+    }
+    try
+    {
+        objthis->Impl->Player->play("", 0);
+        objthis->Animating = true;
+    }
+    
+    catch (...)
+    {
+        TVPConsoleLog("D3DEmotePlayer::load failed");
+    }
+    return TJS_S_OK;
+}
+
+tTJSVariant D3DEmotePlayer::clone(iTJSDispatch2* newlayer)
+{
+    // 转场/建层时 D3DAffineSourceEmote.clone → _player.clone(newlayer)：
+    // 为新 D3DLayer 创建一个状态延续的播放器（同一 motion、进度、变量、时间线），
+    // 并返回对应的脚本对象（ncb 原生实例包装）。
+    // 新播放器必须是独立的 EmotePlayer（只共享 ResourceManager）：clone 时对播放器
+    // 执行 play() 会重置控制状态，若共享同一实例会把原层正在播放的时间线清掉。
+    D3DEmotePlayer* np = new D3DEmotePlayer(newlayer, Impl ? Impl->RM : nullptr);
+    if (Impl && Impl->Player && np->Impl && np->Impl->Player)
+    {
+        try
+        {
+            emoteplayer::EmotePlayer* src = Impl->Player;
+            emoteplayer::EmotePlayer* dst = np->Impl->Player;
+            // 先抓取源播放器的完整状态（含变量/补间/时间线），再在新播放器上重建。
+            tTJSVariant state = src->serialize();
+            dst->set_motionKey(src->get_motionKey());
+            dst->play("", 0);
+            dst->set_tickCount(src->get_tickCount());
+            dst->set_speed(src->get_speed());
+            dst->unserialize(state);
+        }
+        catch (...)
+        {
+            // 状态复制失败不致命：新播放器至少能以默认状态播放同一 motion
+        }
+    }
+    np->ShowFlag = ShowFlag;
+    np->Smoothing = Smoothing;
+    np->MeshDivisionRatio = MeshDivisionRatio;
+    np->BustScale = BustScale;
+    np->HairScale = HairScale;
+    np->PartsScale = PartsScale;
+    np->Animating = Animating;
+
+    iTJSDispatch2* obj = ncbInstanceAdaptor<D3DEmotePlayer>::CreateAdaptor(np, false, true);
+    if (!obj)
+    {
+        delete np;
+        return tTJSVariant();
+    }
+    tTJSVariant v(obj, obj);
+    obj->Release();
+    return v;
+}
+
+void D3DEmotePlayer::skip()
+{
+    if (Impl && Impl->Player)
+        Impl->Player->skip();
+}
+
+void D3DEmotePlayer::pass()
+{
+    if (Impl && Impl->Player)
+        Impl->Player->pass();
+}
+
+void D3DEmotePlayer::progress(tjs_real frames)
+{
+    // 脚本按 60fps 帧数传入 → 换算毫秒
+    if (Impl && Impl->Player)
+    {
+        Impl->Player->set_bustScale(BustScale);
+        Impl->Player->set_hairScale(HairScale);
+        Impl->Player->set_partsScale(PartsScale);
+        Impl->Player->progress(frames * 1000.0 / 60.0);
+        Animating = Impl->Player->get_animating();
+    }
+}
+
+void D3DEmotePlayer::setCoord(tjs_real x, tjs_real y, tjs_real z, tjs_real t)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->setCoord(x, y, t);
+}
+
+void D3DEmotePlayer::setRot(tjs_real angle, tjs_real time, tjs_real easing)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->setRotate(angle, time, easing);
+}
+
+void D3DEmotePlayer::setScale(tjs_real scale, tjs_real time, tjs_real easing)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->setScale(scale, time, easing);
+}
+
+void D3DEmotePlayer::setColor(tjs_uint32 color, tjs_real time, tjs_real easing)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->setColor(color);
+}
+
+void D3DEmotePlayer::setVariable(tTJSString name, tjs_real value, tjs_real time, tjs_real accel)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->setVariable(name, value, time, accel);
+}
+
+tjs_real D3DEmotePlayer::getVariable(tTJSString name)
+{
+    if (Impl && Impl->Player)
+        return Impl->Player->getVariable(name);
+    return 0;
+}
+
+tjs_error D3DEmotePlayer::cb_contains(
+    tTJSVariant* result, tjs_int numparams, tTJSVariant** param, D3DEmotePlayer* objthis)
+{
+    if (!objthis) return TJS_E_FAIL;
+    return emoteplayer::dispatchEmoteHitTest(result, numparams, param,
+        [&](const char* label, tjs_real x, tjs_real y)
+        { return objthis->ShowFlag && objthis->Impl && objthis->Impl->HitFrame.contains(label, x, y, true); });
+}
+tjs_error D3DEmotePlayer::cb_hitTest(
+    tTJSVariant* result, tjs_int numparams, tTJSVariant** param, D3DEmotePlayer* objthis)
+{
+    if (!objthis) return TJS_E_FAIL;
+    return emoteplayer::dispatchEmoteHitTest(result, numparams, param,
+        [&](const char* label, tjs_real x, tjs_real y)
+        { return objthis->ShowFlag && objthis->Impl && objthis->Impl->HitFrame.contains(label, x, y); });
+}
+
+void D3DEmotePlayer::startWind(tjs_real start, tjs_real goal, tjs_real speed, tjs_real powMin,
+                               tjs_real powMax)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->startWind(start, goal, speed, powMin, powMax);
+}
+
+void D3DEmotePlayer::stopWind()
+{
+    if (Impl && Impl->Player)
+        Impl->Player->stopWind();
+}
+
+void D3DEmotePlayer::playTimeline(tTJSString name, tjs_int flags)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->playTimeline(name, flags);
+}
+
+void D3DEmotePlayer::stopTimeline(tTJSString name)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->stopTimeline(name);
+}
+
+void D3DEmotePlayer::fadeOutTimeline(tTJSString name, tjs_real time, tjs_real easing)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->fadeOutTimeline(name, time, easing);
+}
+
+void D3DEmotePlayer::setTimelineBlendRatio(tTJSString name, tjs_real ratio, tjs_real time,
+                                           tjs_real easing, tjs_int flag)
+{
+    if (Impl && Impl->Player)
+        Impl->Player->setTimelineBlendRatio(name, ratio, time, easing);
+}
+
+bool D3DEmotePlayer::isTimelinePlaying(tTJSString name)
+{
+    if (Impl && Impl->Player)
+        return Impl->Player->getTimelinePlaying(name);
+    return false;
+}
+
+tjs_real D3DEmotePlayer::getTimelineBlendRatio(tTJSString name)
+{
+    // 通过 getPlayingTimelineInfoList 查询
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getPlayingTimelineInfoList();
+        if (list.Type() == tvtObject)
+        {
+            iTJSDispatch2* arr = list.AsObjectNoAddRef();
+            tTJSVariant count;
+            if (TJS_SUCCEEDED(arr->PropGet(0, TJS_N("count"), nullptr, &count, arr)))
+            {
+                tjs_int n = (tjs_int)count;
+                for (tjs_int i = 0; i < n; i++)
+                {
+                    tTJSVariant item;
+                    if (TJS_SUCCEEDED(arr->PropGetByNum(0, i, &item, arr)) &&
+                        item.Type() == tvtObject)
+                    {
+                        iTJSDispatch2* dict = item.AsObjectNoAddRef();
+                        tTJSVariant label, ratio;
+                        if (TJS_SUCCEEDED(dict->PropGet(0, TJS_N("label"), nullptr, &label, dict)) &&
+                            label.Type() != tvtVoid && tTJSString(label) == name &&
+                            TJS_SUCCEEDED(dict->PropGet(0, TJS_N("blendRatio"), nullptr, &ratio, dict)))
+                            return (tjs_real)ratio;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+tjs_int D3DEmotePlayer::countMainTimelines()
+{
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getMainTimelineLabelList();
+        if (list.Type() == tvtObject)
+        {
+            tTJSVariant count;
+            if (TJS_SUCCEEDED(list.AsObjectNoAddRef()->PropGet(0, TJS_N("count"), nullptr, &count,
+                                                               list.AsObjectNoAddRef())))
+                return (tjs_int)count;
+        }
+    }
+    return 0;
+}
+
+tTJSString D3DEmotePlayer::getMainTimelineLabelAt(tjs_int i)
+{
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getMainTimelineLabelList();
+        if (list.Type() == tvtObject)
+        {
+            tTJSVariant item;
+            if (TJS_SUCCEEDED(list.AsObjectNoAddRef()->PropGetByNum(0, i, &item,
+                                                                    list.AsObjectNoAddRef())))
+                return tTJSString(item);
+        }
+    }
+    return tTJSString();
+}
+
+tjs_int D3DEmotePlayer::countDiffTimelines()
+{
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getDiffTimelineLabelList();
+        if (list.Type() == tvtObject)
+        {
+            tTJSVariant count;
+            if (TJS_SUCCEEDED(list.AsObjectNoAddRef()->PropGet(0, TJS_N("count"), nullptr, &count,
+                                                               list.AsObjectNoAddRef())))
+                return (tjs_int)count;
+        }
+    }
+    return 0;
+}
+
+tTJSString D3DEmotePlayer::getDiffTimelineLabelAt(tjs_int i)
+{
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getDiffTimelineLabelList();
+        if (list.Type() == tvtObject)
+        {
+            tTJSVariant item;
+            if (TJS_SUCCEEDED(list.AsObjectNoAddRef()->PropGetByNum(0, i, &item,
+                                                                    list.AsObjectNoAddRef())))
+                return tTJSString(item);
+        }
+    }
+    return tTJSString();
+}
+
+tjs_int D3DEmotePlayer::countPlayingTimelines()
+{
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getPlayingTimelineInfoList();
+        if (list.Type() == tvtObject)
+        {
+            tTJSVariant count;
+            if (TJS_SUCCEEDED(list.AsObjectNoAddRef()->PropGet(0, TJS_N("count"), nullptr, &count,
+                                                               list.AsObjectNoAddRef())))
+                return (tjs_int)count;
+        }
+    }
+    return 0;
+}
+
+tTJSString D3DEmotePlayer::getPlayingTimelineLabelAt(tjs_int i)
+{
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getPlayingTimelineInfoList();
+        if (list.Type() == tvtObject)
+        {
+            tTJSVariant item;
+            if (TJS_SUCCEEDED(list.AsObjectNoAddRef()->PropGetByNum(0, i, &item,
+                                                                    list.AsObjectNoAddRef())) &&
+                item.Type() == tvtObject)
+            {
+                tTJSVariant label;
+                if (TJS_SUCCEEDED(item.AsObjectNoAddRef()->PropGet(0, TJS_N("label"), nullptr,
+                                                                   &label, item.AsObjectNoAddRef())))
+                    return tTJSString(label);
+            }
+        }
+    }
+    return tTJSString();
+}
+
+tjs_int D3DEmotePlayer::getPlayingTimelineFlagsAt(tjs_int i)
+{
+    if (Impl && Impl->Player)
+    {
+        tTJSVariant list = Impl->Player->getPlayingTimelineInfoList();
+        if (list.Type() == tvtObject)
+        {
+            tTJSVariant item;
+            if (TJS_SUCCEEDED(list.AsObjectNoAddRef()->PropGetByNum(0, i, &item,
+                                                                    list.AsObjectNoAddRef())) &&
+                item.Type() == tvtObject)
+            {
+                tTJSVariant flags;
+                if (TJS_SUCCEEDED(item.AsObjectNoAddRef()->PropGet(0, TJS_N("flags"), nullptr,
+                                                                   &flags, item.AsObjectNoAddRef())))
+                    return (tjs_int)flags;
+            }
+        }
+    }
+    return 0;
+}
+
+void D3DEmotePlayer::DrawDirect(void* target)
+{
+    if (!ShowFlag || !Impl || !Impl->Player || !Device || !Device->GetBackend() || !target)
+        return;
+    krkr::iTVPRenderBackend* backend = Device->GetBackend();
+    const int width = Device->GetWidth(), height = Device->GetHeight();
+    if (width <= 0 || height <= 0)
+        return;
+    // Use the complete layer affine transform. No scale extraction, integer rounding,
+    // axis-specific fallback or inverse matrix is needed for rendering or hit testing.
+    emoteplayer::Matrix4 transform =
+        Layer ? emoteplayer::emote_make_mat4(Layer->Matrix) : emoteplayer::Matrix4();
+    transform = emoteplayer::emote_translate(emoteplayer::Matrix4(), width * 0.5f,
+                                             height * 0.5f, 0.0f) * transform;
+    // 扁平直绘：不再建 EmoteTarget；蒙版目标也从共享池按需申请（无蒙版则零离屏对象）
+    Impl->Player->drawToTarget(backend, target, nullptr, false, width, height, 0, 0,
+                               width, height, transform);
+    Impl->HitFrame = Impl->Player->getHitFrame();
+    Animating = Impl->Player->get_animating();
+}
+
+void D3DEmotePlayer::finalize()
+{
+    // 此函数只用于数据清理，不用于实例删除，否则析构函数会二次删除
+    // delete this;
+}
+
+} // namespace drawdevice

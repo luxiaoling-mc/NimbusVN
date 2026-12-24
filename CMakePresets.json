@@ -1,0 +1,415 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 28,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "Windows Config",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "WINDOWS": true,
+                "MINGW": true,
+                "CMAKE_SYSTEM_NAME": "Windows",
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "binaryDir": "${sourceDir}/out/windows"
+        },
+        {
+            "name": "Windows Config MSVC",
+            "generator": "Visual Studio 17 2022",
+            "architecture": "x64",
+            "cacheVariables": {
+                "WINDOWS": true,
+                "MSVC": true,
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "binaryDir": "${sourceDir}/out/windows-msvc",
+            "vendor": {
+                "microsoft.com/VisualStudioSettings/CMake/1.0": {
+                    "hostOS": ["Windows"]
+                }
+            }
+        },
+        {
+            "name": "Windows Config 32",
+            "generator": "Visual Studio 17 2022",
+            "architecture": "Win32",
+            "cacheVariables": {
+                "WINDOWS": true,
+                "MSVC": true,
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "binaryDir": "${sourceDir}/out/windows-32",
+            "vendor": {
+                "microsoft.com/VisualStudioSettings/CMake/1.0": {
+                    "hostOS": ["Windows"]
+                }
+            }
+        },
+        {
+            "name": "Linux Config",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "LINUX": true,
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            },
+            "binaryDir": "${sourceDir}/out/linux"
+        },
+        {
+            "name": "Windows Config OA",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "WINDOWS": true,
+                "MINGW": true,
+                "CMAKE_SYSTEM_NAME": "Windows",
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+                "ENGINE_KRKR": false,
+                "ENGINE_ARTEMIS": true,
+                "OA_ENABLE_TESTS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "binaryDir": "${sourceDir}/out/windows-oa"
+        },
+        {
+            "name": "Windows Config ONS",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "WINDOWS": true,
+                "MINGW": true,
+                "CMAKE_SYSTEM_NAME": "Windows",
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+                "ENGINE_KRKR": false,
+                "ENGINE_ARTEMIS": false,
+                "ENGINE_ONSCRIPTER": true,
+                "VCPKG_INSTALLED_DIR": "${sourceDir}/out/windows/vcpkg_installed"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "binaryDir": "${sourceDir}/out/windows-ons"
+        },
+        {
+            "name": "Linux Config OA",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "LINUX": true,
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+                "ENGINE_KRKR": false,
+                "ENGINE_ARTEMIS": true,
+                "OA_ENABLE_TESTS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            },
+            "binaryDir": "${sourceDir}/out/linux-oa"
+        },
+        {
+            "name": "Linux Config ONS",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "LINUX": true,
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+                "ENGINE_KRKR": false,
+                "ENGINE_ARTEMIS": false,
+                "ENGINE_ONSCRIPTER": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            },
+            "binaryDir": "${sourceDir}/out/linux-ons"
+        },
+        {
+            "name": "mingw-asan-fuzz",
+            "displayName": "NimbusVN artemis: x64-mingw-static + ASan + fuzzer targets",
+            "generator": "Ninja",
+            "cacheVariables": {
+                "WINDOWS": true,
+                "MINGW": true,
+                "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+                "VCPKG_TARGET_TRIPLET": "x64-mingw-static",
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "ENGINE_KRKR": false,
+                "ENGINE_ARTEMIS": true,
+                "OA_ENABLE_ASAN": true,
+                "OA_ENABLE_TESTS": true,
+                "OA_ENABLE_FUZZ": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "binaryDir": "${sourceDir}/out/mingw-asan"
+        },
+        {
+            "name": "Emscripten Config",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "CMAKE_SYSTEM_NAME" : "Emscripten",
+                "CMAKE_SYSTEM_VERSION" : "1",
+                "CMAKE_C_COMPILER": "emcc.bat",
+                "CMAKE_CXX_COMPILER": "em++.bat",
+                "EMSCRIPTEN": true,
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+                "CMAKE_TOOLCHAIN_FILE": "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+            },
+            "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+            "binaryDir": "${sourceDir}/out/emscripten"
+        },
+        {
+            "name": "macOS Config",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "MACOS": true,
+                "CMAKE_SYSTEM_NAME": "Darwin",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "11.0",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "USE_RENDER_GL": true,
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "binaryDir": "${sourceDir}/out/macos"
+        },
+        {
+            "name": "macOS Config ONS",
+            "generator": "Ninja Multi-Config",
+            "cacheVariables": {
+                "MACOS": true,
+                "CMAKE_SYSTEM_NAME": "Darwin",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "11.0",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_MAKE_PROGRAM": "ninja",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+                "ENGINE_KRKR": false,
+                "ENGINE_ARTEMIS": false,
+                "ENGINE_ONSCRIPTER": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "binaryDir": "${sourceDir}/out/macos-ons"
+        },
+        {
+            "name": "iOS Simulator Config",
+            "generator": "Xcode",
+            "cacheVariables": {
+                "IOS": true,
+                "CMAKE_SYSTEM_NAME": "iOS",
+                "CMAKE_OSX_SYSROOT": "iphonesimulator",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "VCPKG_TARGET_TRIPLET": "arm64-ios-simulator",
+                "USE_FFMPEG": true,
+                "USE_RENDER_GL": true,
+                "USE_RENDER_VK": false,
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "binaryDir": "${sourceDir}/out/ios-simulator"
+        },
+        {
+            "name": "iOS Device Config",
+            "generator": "Xcode",
+            "cacheVariables": {
+                "IOS": true,
+                "CMAKE_SYSTEM_NAME": "iOS",
+                "CMAKE_OSX_SYSROOT": "iphoneos",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "VCPKG_TARGET_TRIPLET": "arm64-ios",
+                "USE_FFMPEG": true,
+                "USE_RENDER_GL": true,
+                "USE_RENDER_VK": false,
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "binaryDir": "${sourceDir}/out/ios-device"
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "Windows Debug Build",
+            "configurePreset": "Windows Config",
+            "configuration": "Debug"
+        },
+        {
+            "name": "Windows Release Build",
+            "configurePreset": "Windows Config",
+            "configuration": "Release"
+        },
+        {
+            "name": "Windows Debug Build MSVC",
+            "configurePreset": "Windows Config MSVC",
+            "configuration": "Debug"
+        },
+        {
+            "name": "Windows Release Build MSVC",
+            "configurePreset": "Windows Config MSVC",
+            "configuration": "Release"
+        },
+        {
+            "name": "Windows Debug Build 32",
+            "configurePreset": "Windows Config 32",
+            "configuration": "Debug"
+        },
+        {
+            "name": "Windows Release Build 32",
+            "configurePreset": "Windows Config 32",
+            "configuration": "Release"
+        },
+        {
+            "name": "Linux Debug Build",
+            "configurePreset": "Linux Config",
+            "configuration": "Debug"
+        },
+        {
+            "name": "Linux Release Build",
+            "configurePreset": "Linux Config",
+            "configuration": "Release"
+        },
+        {
+            "name": "Windows Release Build OA",
+            "configurePreset": "Windows Config OA",
+            "configuration": "Release"
+        },
+        {
+            "name": "Linux Release Build OA",
+            "configurePreset": "Linux Config OA",
+            "configuration": "Release"
+        },
+        {
+            "name": "Linux Release Build ONS",
+            "configurePreset": "Linux Config ONS",
+            "configuration": "Release"
+        },
+        {
+            "name": "Windows Release Build ONS",
+            "configurePreset": "Windows Config ONS",
+            "configuration": "Release"
+        },
+        {
+            "name": "Windows Debug Build ONS",
+            "configurePreset": "Windows Config ONS",
+            "configuration": "Debug"
+        },
+        {
+            "name": "mingw-asan-fuzz",
+            "configurePreset": "mingw-asan-fuzz"
+        },
+        {
+            "name": "Emscripten Debug Build",
+            "configurePreset": "Emscripten Config",
+            "configuration": "Debug"
+        },
+        {
+            "name": "Emscripten Release Build",
+            "configurePreset": "Emscripten Config",
+            "configuration": "Release"
+        },
+        {
+            "name": "macOS Debug Build",
+            "configurePreset": "macOS Config",
+            "configuration": "Debug"
+        },
+        {
+            "name": "macOS Release Build",
+            "configurePreset": "macOS Config",
+            "configuration": "Release"
+        },
+        {
+            "name": "macOS Release Build ONS",
+            "configurePreset": "macOS Config ONS",
+            "configuration": "Release"
+        },
+        {
+            "name": "iOS Simulator Debug Build",
+            "configurePreset": "iOS Simulator Config",
+            "configuration": "Debug"
+        },
+        {
+            "name": "iOS Simulator Release Build",
+            "configurePreset": "iOS Simulator Config",
+            "configuration": "Release"
+        },
+        {
+            "name": "iOS Device Debug Build",
+            "configurePreset": "iOS Device Config",
+            "configuration": "Debug"
+        },
+        {
+            "name": "iOS Device Release Build",
+            "configurePreset": "iOS Device Config",
+            "configuration": "Release"
+        }
+    ]
+}

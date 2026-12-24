@@ -1,0 +1,10 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "krkr",
+  "version": "0.1.0",
+  "description": "Kirikiri SDL3 Engine - OpenHarmony Port",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {}
+}

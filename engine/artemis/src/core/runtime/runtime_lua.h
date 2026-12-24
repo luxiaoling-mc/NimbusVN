@@ -1,0 +1,217 @@
+#pragma once
+// Lua 5.1 host bridge for Artemis — public contract. The runtime's Lua domain: one thin contract header + ONE implementation TU (core/runti...
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+struct lua_State;
+
+namespace oa::runtime {
+struct Value;
+} // namespace oa::runtime
+
+namespace oa::runtime {
+
+struct LuaError : std::runtime_error {
+    explicit LuaError(const std::string& msg) : std::runtime_error(msg) {}
+};
+
+/// Tag-filter dispatch verdict ( LuaTagFilterDecision).
+enum class FilterDecision { Missing, PassThrough, Consume };
+
+struct LuaHost {
+    // -- files ----------------------------------------------------------------
+    std::function<std::optional<std::vector<uint8_t>>(const std::string&)> read_file;
+    std::function<bool(const std::string&)> is_file_exists;
+    /// Absolute save-area root for the Lua `io.open` redirect (see
+    /// InterpreterHooks::save_root). Empty = stock behaviour (process CWD).
+    std::function<std::string()> save_root;
+
+    // -- variables ------------------------------------------------------------
+    std::function<const oa::runtime::Value*(const std::string&)> get_var;
+    std::function<void(const std::string&, oa::runtime::Value)> set_var;
+
+    // -- interpreter wiring ---------------------------------------------------
+    /// Queue one engine tag (bypasses the tag filter). Filled by Interpreter.
+    std::function<void(std::string tag, std::map<std::string, std::string> params)>
+        enqueue_tag;
+    /// Sync e:tag{"var",...} application (never queued).
+    std::function<bool(std::map<std::string, std::string> params)> apply_var_tag;
+    /// e:tag{...}: execute a presentation tag synchronously. Returns false when
+    /// the engine cannot run it inline (control flow / not wired) so the Lua
+    /// side falls back to the deferred queue.
+    std::function<bool(const std::string&, std::map<std::string, std::string>)> run_tag_now;
+    /// `e:tag{"return"}` 在事件处理会话里 = 框架的 ReturnStack：立即收掉这一层
+    /// （原版 e:tag 就是立即执行）。返回 false = 没有会话，走普通 tag 路径。
+    std::function<bool()> handler_return;
+    /// Sync Lua-originated e:tag{"calllua",...} dispatch.
+    std::function<bool(const std::string& function,
+                       const std::map<std::string, std::string>& params)>
+        run_calllua_sync;
+    /// Register/clear an event-handler name (onEnterFrame=..., onSave=..., ...).
+    std::function<void(const std::string& event_name, const std::string& fn_name)>
+        set_event_handler;
+    /// Call a Lua global function by dotted name from the engine side (no
+    /// args); used for event handlers. Returns false when missing.
+    std::function<bool(const std::string& fn_name)> call_handler;
+
+    // -- E-mote layer methods -------------------------------------------------
+    std::function<bool(const std::string& id, const std::string& method,
+                       const std::string& s, const std::string& s2, double n1,
+                       double n2, double n3, double* out, std::string* sout)>
+        emote_method;
+
+    // -- status/waits ---------------------------------------------------------
+    std::function<int()> get_script_status;
+    std::function<void(int)> set_script_status;
+    /// Monotonic per-tick frame number (e:getFrameNumber); absent host ->
+    /// interpreter falls back to an fps projection of its clock.
+    std::function<uint64_t()> frame_number;
+    /// e:getScriptStack(): outermost call frame first, currently executing
+    /// script LAST (Lua indexes stack[#stack] as "this file" and
+    /// stack[#stack-1] as "the caller" — macro.iet's get_filename /
+    /// get_prefilename filters). Absent host -> empty table.
+    std::function<std::vector<std::pair<std::string, size_t>>()> script_stack;
+    /// e:getScriptBlock(frame): the tag row at frame.file : frame.index —
+    /// {command = tag name, parameter = raw params}. The iMel framework's
+    /// return filter (macro.iet tagFilters["return"]) inspects the row the
+    /// return lands on to decide whether to reset eventfilter; the previous
+    /// nil stub crashed it with "attempt to index local 'currentTag'".
+    struct ScriptBlock {
+        std::string command;
+        std::map<std::string, std::string> params;
+        /// 该行的**脚本源码行号**（不是指令序号）。框架的自动缓存用
+        /// `e:getScriptBlock(frame).line` 记住"读到第几行"，缺这个字段
+        /// 会在 syscache.iet 里 `tonumber(nil)` 崩掉整条缓存链。
+        size_t line = 0;
+    };
+    std::function<std::optional<ScriptBlock>(const std::string& file, size_t index)>
+        script_block;
+    /// FPM e:debugSkip (次の選択肢に進む / 高速スキップ; select.lua
+    /// goNextSelectLoop). index = 99999 in FPM calls. Wired by GameRuntime to
+    /// start the engine exskip fast-forward state.
+    std::function<void(int64_t index)> debug_skip_start = [](int64_t) {};
+    /// Fields for e:getScriptWaitReason (time/textTween/textClearTween/sound/video).
+    std::function<std::map<std::string, std::string>()> get_wait_reason;
+
+    // -- clock / platform -----------------------------------------------------
+    std::function<uint64_t()> now_ms;
+    std::function<std::string()> platform;
+
+    // -- input (defaults: empty; runtime wires real state in M5) --------------
+    std::function<bool(int)> is_down = [](int) { return false; };
+    std::function<bool(int)> is_down_edge = [](int) { return false; };
+    std::function<bool(int)> is_up_edge = [](int) { return false; };
+    std::function<bool(int)> is_push = [](int) { return false; };
+    std::function<bool(int)> is_decide = [](int) { return false; };
+    std::function<std::pair<int, int>()> get_mouse_point = [] { return std::pair(0, 0); };
+    std::function<void(int, int)> override_key = [](int, int) {};
+    std::function<void(const std::string&, const std::string&)> set_magic_path =
+        [](const std::string&, const std::string&) {};
+
+    // -- surfaces/fonts (defaults inert; runtime provides in M5) ---------------
+    std::function<bool(const std::string&)> bind_surface_async = [](const std::string&) {
+        return true;
+    };
+    std::function<void(const std::string&)> unbind_surface = [](const std::string&) {};
+    std::function<void()> clear_surface_load_queue = [] {};
+    std::function<bool()> is_loading_surface = [] { return false; };
+    std::function<void()> restore_font_cache = [] {};
+    std::function<std::optional<std::map<std::string, std::string>>(const std::string&)>
+        load_png_comments = [](const std::string&)
+        -> std::optional<std::map<std::string, std::string>> { return std::nullopt; };
+};
+
+class LuaBridge {
+public:
+    explicit LuaBridge(LuaHost host);
+    ~LuaBridge();
+    LuaBridge(const LuaBridge&) = delete;
+    LuaBridge& operator=(const LuaBridge&) = delete;
+
+    lua_State* state() const { return L_; }
+    LuaHost& host() { return host_; }
+    const LuaHost& host() const { return host_; }
+
+    /// Run Lua source in the shared VM.
+    void run_code(const std::string& code, const std::string& chunk_name);
+    /// Call a global dotted function with string-valued params (the engine
+    /// handle userdata is passed as the first argument, FPM's (e, p)
+    /// convention). False when the function is missing.
+    bool call_function(const std::string& dotted,
+                       const std::map<std::string, std::string>& params);
+    /// Call a plain global function by (dotted) name with no arguments.
+    bool call_plain(const std::string& dotted);
+    /// e:include semantics: execute a project file in the same VM.
+    void include_file(const std::string& path);
+
+    /// Debug: current Lua call stack (short_src:line name) — valid while a
+    /// Lua function is on the C stack (e.g. inside an e:* call).
+    std::string stack_trace(int max_depth = 12) const;
+
+    /// Engine->game-Lua dispatch error policy (docs/research/130).
+    void report_dispatch_error(const char* what, const std::string& name,
+                               const std::string& msg) const;
+
+    /// Inline tag filter dispatch (registry table + dotted lookup + call).
+    FilterDecision run_tag_filter(const std::string& tag,
+                                  const std::map<std::string, std::string>& params);
+    /// Whether the script registered any tag filter at all (e:setTagFilter).
+    /// The interpreter uses this to decide whether a scenario text row has a
+    /// framework `print` handler to consult (iMel multi-language).
+    bool has_tag_filters() const;
+    /// 当前是否正在执行一个 tag filter。过滤器内部用 e:tag/e:enqueueTag
+    /// 重新投递"真正的命令"（trans/wait/stop 都这么写），那些命令必须按
+    /// 原样执行，不能再被同一条过滤器接住 —— 队列侧据此打 skip_filter。
+    bool in_tag_filter() const { return tag_filter_depth_ > 0; }
+
+    /// e:setEventFilter dispatch: calls the stored eventFilter(e, name,
+    /// params). Returns
+    /// 1 = script claims the event (engine must NOT dispatch), 2 = pretend
+    /// failure; nullopt when no filter is installed or it returned 0/errored.
+    std::optional<int> run_event_filter(const std::string& name,
+                                        const std::map<std::string, std::string>& params);
+
+    /// e:setTagFilter / e:setEventFilter / e:setLogFilter storage.
+    /// Tag and event filters use luaL_ref to hold Lua objects without
+    /// polluting the registry with named string keys.
+    void store_tag_filter(lua_State* L, int idx);
+    void store_event_filter(lua_State* L, int idx);
+    void store_log_filter(lua_State* L, int idx);
+
+    /// LCG (31-bit non-negative integers).
+    int64_t next_random();
+
+    /// Encoding conversion (utf-8 identity today; sjis pairs later).
+    static std::string convert_encoding(const std::string& from, const std::string& to,
+                                        const std::string& source);
+
+private:
+    void install_engine_api();
+    /// Push the engine handle userdata onto the stack (the `e` value of
+    /// host->Lua calls); engine_ref_ is its anonymous registry anchor.
+    void push_engine(lua_State* L) const;
+
+    lua_State* L_ = nullptr;
+    LuaHost host_;
+    uint64_t random_state_ = 0x9E3779B97F4A7C15ull;
+    bool random_seeded_ = false;
+
+    /// Anonymous registry anchor of the engine handle userdata (luaL_ref,
+    /// set in the constructor; see the bridge-object section of
+    /// runtime_lua.cpp). No named registry entry exists.
+    int engine_ref_;
+
+    /// luaL_ref handles for filter callbacks (LUA_NOREF = not installed).
+    int tag_filter_ref_;
+    /// 正在执行的 tag filter 层数（过滤器里 e:tag / e:enqueueTag 的判据）。
+    int tag_filter_depth_ = 0;
+    int event_filter_ref_;
+    /// Log filter is a plain integer (0 = raw, 1 = suppressed); no Lua ref.
+    int log_filter_value_;
+};
+
+} // namespace oa::runtime

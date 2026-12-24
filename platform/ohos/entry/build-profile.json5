@@ -1,0 +1,17 @@
+{
+  "apiType": "stageMode",
+  "buildOption": {
+    "externalNativeOptions": {
+      "path": "../../../CMakeLists.txt",
+      "arguments": "-DOHOS=TRUE -DOHOS_STL=c++_shared -DUSE_FFMPEG=ON -DUSE_RENDER_VK=OFF -DENGINE_KRKR=ON -DENGINE_ARTEMIS=ON -DENGINE_ONSCRIPTER=ON",
+      "abiFilters": ["arm64-v8a"],
+      "cppFlags": "--std=c++17"
+    }
+  },
+  "targets": [
+    {
+      "name": "default",
+      "runtimeOS": "HarmonyOS"
+    }
+  ]
+}

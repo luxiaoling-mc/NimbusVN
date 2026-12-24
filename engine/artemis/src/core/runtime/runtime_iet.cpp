@@ -1,0 +1,4048 @@
+// =========================================================================== runtime_iet.cpp — the complete oa::runtime module in ONE tran...
+#include "core/runtime/runtime_iet.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <set>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "core/media/image.h"
+#include "core/util/charset.h"
+#include "platform/Dialog.h"
+#include "platform/InputBox.h"
+#include "platform/PlatformInfo.h"
+
+namespace oa::runtime {
+
+namespace {
+bool is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+} // namespace
+
+// ---------------------------------------------------------------------------
+// §1 values — Value conversions + VariableStore domains
+// ---------------------------------------------------------------------------
+
+std::optional<int64_t> Value::as_int() const {
+    switch (kind) {
+        case ValueKind::Int:
+            return int_val;
+        case ValueKind::Float:
+            return int64_t(float_val);
+        case ValueKind::Bool:
+            return bool_val ? 1 : 0;
+        case ValueKind::Null:
+            return 0;
+        case ValueKind::String: {
+            // Rust parse::<i64> semantics: full-string, optional sign.
+            const char* p = str_val.c_str();
+            char* end = nullptr;
+            errno = 0;
+            const long long v = std::strtoll(p, &end, 10);
+            if (errno != 0 || end == p || *end != '\0') return std::nullopt;
+            return int64_t(v);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<double> Value::as_float() const {
+    switch (kind) {
+        case ValueKind::Int:
+            return double(int_val);
+        case ValueKind::Float:
+            return float_val;
+        case ValueKind::Bool:
+            return bool_val ? 1.0 : 0.0;
+        case ValueKind::Null:
+            return 0.0;
+        case ValueKind::String: {
+            const char* p = str_val.c_str();
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(p, &end);
+            if (errno != 0 || end == p || *end != '\0') return std::nullopt;
+            return v;
+        }
+    }
+    return std::nullopt;
+}
+
+bool Value::to_bool() const {
+    switch (kind) {
+        case ValueKind::Int:
+            return int_val != 0;
+        case ValueKind::Float:
+            return float_val != 0.0;
+        case ValueKind::Bool:
+            return bool_val;
+        case ValueKind::String:
+            return !str_val.empty(); // non-empty string is truthy, even "0"
+        case ValueKind::Null:
+            return false;
+    }
+    return false;
+}
+
+std::string Value::to_string() const {
+    switch (kind) {
+        case ValueKind::Int:
+            return std::to_string(int_val);
+        case ValueKind::Float:
+            return to_display();
+        case ValueKind::Bool:
+            return bool_val ? "1" : "0";
+        case ValueKind::String:
+            return str_val;
+        case ValueKind::Null:
+            return "";
+    }
+    return "";
+}
+
+std::string Value::to_display() const {
+    switch (kind) {
+        case ValueKind::Float: {
+            // Shortest round-trip repr without exponent for typical ranges
+            // (float display formatting; engine-internal consistent).
+            char buf[64];
+            auto res = std::to_chars(buf, buf + sizeof(buf), float_val);
+            if (res.ec == std::errc()) {
+                std::string s(buf, res.ptr);
+                // Rust never prints "+"; to_chars prints integers w/o trailing
+                // ".0" already under default (shortest) format.
+                return s;
+            }
+            return std::to_string(float_val);
+        }
+        default:
+            return to_string();
+    }
+}
+
+VariableStore::Map* VariableStore::domain_of(const std::string& name) {
+    if (name.rfind("g.", 0) == 0) return &global;
+    if (name.rfind("s.", 0) == 0) return &system;
+    if (name.rfind("t.", 0) == 0) return &temp;
+    return &local;
+}
+
+const VariableStore::Map* VariableStore::domain_of(const std::string& name) const {
+    if (name.rfind("g.", 0) == 0) return &global;
+    if (name.rfind("s.", 0) == 0) return &system;
+    if (name.rfind("t.", 0) == 0) return &temp;
+    return &local;
+}
+
+std::optional<Value> VariableStore::get(const std::string& name) const {
+    const Map* m = domain_of(name);
+    const auto it = m->find(name);
+    if (it == m->end()) return std::nullopt;
+    return it->second;
+}
+
+void VariableStore::set(const std::string& name, Value value) {
+    (*domain_of(name))[name] = std::move(value);
+}
+
+void VariableStore::remove(const std::string& name) { domain_of(name)->erase(name); }
+
+void VariableStore::reset_local_temp() {
+    local.clear();
+    temp.clear();
+}
+
+void VariableStore::clear_all() {
+    local.clear();
+    global.clear();
+    temp.clear();
+    system.clear();
+}
+
+// ---------------------------------------------------------------------------
+// §2 expressions — tokenizer + recursive-descent evaluator
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool is_ident_char(char c) {
+    return std::isalnum(uint8_t(c)) || c == '_' || c == '.';
+}
+
+} // namespace
+
+std::string normalize_expr(std::string_view expr) {
+    std::string result;
+    result.reserve(expr.size());
+    size_t i = 0;
+    const size_t n = expr.size();
+    while (i < n) {
+        const char c = expr[i];
+        if (c == '\'') {
+            // string literal: keep as-is
+            result.push_back(c);
+            ++i;
+            while (i < n) {
+                const char cc = expr[i++];
+                result.push_back(cc);
+                if (cc == '\'') break;
+            }
+        } else if (c == '$') {
+            if (i + 1 < n) {
+                const char nx = expr[i + 1];
+                if (std::isalpha(uint8_t(nx)) || nx == '_' || nx == '.') {
+                    ++i; // skip '$'
+                    continue;
+                }
+            }
+            result.push_back('$');
+            ++i;
+        } else {
+            result.push_back(c);
+            ++i;
+        }
+    }
+    return result;
+}
+
+namespace {
+
+enum class Tok {
+    Number, // raw text
+    String, // decoded text
+    Ident,  // raw text
+    Plus, Minus, Star, Slash, Percent, Eq, Neq, Lt, Le, Gt, Ge, And, Or,
+    LParen, RParen, Comma, End,
+};
+
+struct Token {
+    Tok kind;
+    std::string text;
+};
+
+std::vector<Token> tokenize(std::string_view input) {
+    std::vector<Token> out;
+    size_t i = 0;
+    const size_t n = input.size();
+    auto fail = [&](const std::string& m) -> std::vector<Token> {
+        throw ExpressionError(m);
+    };
+    while (i < n) {
+        const char c = input[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            ++i;
+            continue;
+        }
+        switch (c) {
+            case '+': out.push_back({Tok::Plus, {}}); ++i; continue;
+            case '-': out.push_back({Tok::Minus, {}}); ++i; continue;
+            case '*': out.push_back({Tok::Star, {}}); ++i; continue;
+            case '/': out.push_back({Tok::Slash, {}}); ++i; continue;
+            case '%': out.push_back({Tok::Percent, {}}); ++i; continue;
+            case '(': out.push_back({Tok::LParen, {}}); ++i; continue;
+            case ')': out.push_back({Tok::RParen, {}}); ++i; continue;
+            case ',': out.push_back({Tok::Comma, {}}); ++i; continue;
+            case '=':
+                if (i + 1 < n && input[i + 1] == '=') {
+                    out.push_back({Tok::Eq, {}});
+                    i += 2;
+                } else {
+                    return fail("expected ==");
+                }
+                continue;
+            case '!':
+                if (i + 1 < n && input[i + 1] == '=') {
+                    out.push_back({Tok::Neq, {}});
+                    i += 2;
+                } else {
+                    return fail("unexpected '!'");
+                }
+                continue;
+            case '<':
+                if (i + 1 < n && input[i + 1] == '=') {
+                    out.push_back({Tok::Le, {}});
+                    i += 2;
+                } else {
+                    out.push_back({Tok::Lt, {}});
+                    ++i;
+                }
+                continue;
+            case '>':
+                if (i + 1 < n && input[i + 1] == '=') {
+                    out.push_back({Tok::Ge, {}});
+                    i += 2;
+                } else {
+                    out.push_back({Tok::Gt, {}});
+                    ++i;
+                }
+                continue;
+            case '&':
+                if (i + 1 < n && input[i + 1] == '&') {
+                    out.push_back({Tok::And, {}});
+                    i += 2;
+                } else {
+                    return fail("expected &&");
+                }
+                continue;
+            case '|':
+                if (i + 1 < n && input[i + 1] == '|') {
+                    out.push_back({Tok::Or, {}});
+                    i += 2;
+                } else {
+                    return fail("expected ||");
+                }
+                continue;
+            case '\'': {
+                ++i;
+                std::string s;
+                bool closed = false;
+                while (i < n) {
+                    const char cc = input[i++];
+                    if (cc == '\'') {
+                        closed = true;
+                        break;
+                    }
+                    s.push_back(cc);
+                }
+                if (!closed) return fail("unterminated string literal");
+                out.push_back({Tok::String, std::move(s)});
+                continue;
+            }
+            default: break;
+        }
+        if (std::isdigit(uint8_t(c)) ||
+            (c == '.' && i + 1 < n && std::isdigit(uint8_t(input[i + 1])))) {
+            // Hex: only "0x" form consumes hex digits.
+            if (c == '0' && i + 1 < n && (input[i + 1] == 'x' || input[i + 1] == 'X')) {
+                size_t b = i;
+                i += 2;
+                while (i < n && std::isxdigit(uint8_t(input[i]))) ++i;
+                out.push_back({Tok::Number, std::string(input.substr(b, i - b))});
+                continue;
+            }
+            size_t b = i;
+            while (i < n && (std::isdigit(uint8_t(input[i])) || input[i] == '.')) ++i;
+            out.push_back({Tok::Number, std::string(input.substr(b, i - b))});
+            continue;
+        }
+        if (std::isalpha(uint8_t(c)) || c == '_' || c == '.') {
+            size_t b = i;
+            while (i < n && is_ident_char(input[i])) ++i;
+            out.push_back({Tok::Ident, std::string(input.substr(b, i - b))});
+            continue;
+        }
+        return fail("unexpected character in expression");
+    }
+    out.push_back({Tok::End, {}});
+    return out;
+}
+
+class Parser {
+public:
+    Parser(std::vector<Token> tokens, const VariableStore& vars)
+        : toks_(std::move(tokens)), vars_(&vars) {}
+
+    Value parse() { return parse_or(); }
+
+private:
+    const Token& peek() const {
+        static const Token kEnd{Tok::End, ""};
+        return pos_ < toks_.size() ? toks_[pos_] : kEnd;
+    }
+    Token next() {
+        const Token t = peek();
+        if (pos_ < toks_.size()) ++pos_;
+        return t;
+    }
+    void expect(Tok k) {
+        if (peek().kind != k) throw ExpressionError("expected token");
+        ++pos_;
+    }
+    static bool tok_eq(const Token& t, Tok k) { return t.kind == k; }
+
+    Value parse_or() {
+        Value left = parse_and();
+        while (tok_eq(peek(), Tok::Or)) {
+            next();
+            const Value right = parse_and();
+            left = Value::make_bool(left.to_bool() || right.to_bool());
+        }
+        return left;
+    }
+    Value parse_and() {
+        Value left = parse_equality();
+        while (tok_eq(peek(), Tok::And)) {
+            next();
+            const Value right = parse_equality();
+            left = Value::make_bool(left.to_bool() && right.to_bool());
+        }
+        return left;
+    }
+    Value parse_equality() {
+        Value left = parse_comparison();
+        for (;;) {
+            if (tok_eq(peek(), Tok::Eq)) {
+                next();
+                const Value right = parse_comparison();
+                left = Value::make_bool(values_equal(left, right));
+            } else if (tok_eq(peek(), Tok::Neq)) {
+                next();
+                const Value right = parse_comparison();
+                left = Value::make_bool(!values_equal(left, right));
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+    Value parse_comparison() {
+        Value left = parse_addition();
+        for (;;) {
+            if (tok_eq(peek(), Tok::Lt)) {
+                next();
+                const Value right = parse_addition();
+                left = compare(left, right, [](double a, double b) { return a < b; });
+            } else if (tok_eq(peek(), Tok::Le)) {
+                next();
+                const Value right = parse_addition();
+                left = compare(left, right, [](double a, double b) { return a <= b; });
+            } else if (tok_eq(peek(), Tok::Gt)) {
+                next();
+                const Value right = parse_addition();
+                left = compare(left, right, [](double a, double b) { return a > b; });
+            } else if (tok_eq(peek(), Tok::Ge)) {
+                next();
+                const Value right = parse_addition();
+                left = compare(left, right, [](double a, double b) { return a >= b; });
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+    Value parse_addition() {
+        Value left = parse_multiplication();
+        for (;;) {
+            if (tok_eq(peek(), Tok::Plus)) {
+                next();
+                const Value right = parse_multiplication();
+                left = add(left, right);
+            } else if (tok_eq(peek(), Tok::Minus)) {
+                next();
+                const Value right = parse_multiplication();
+                left = sub(left, right);
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+    Value parse_multiplication() {
+        Value left = parse_primary();
+        for (;;) {
+            if (tok_eq(peek(), Tok::Star)) {
+                next();
+                const Value right = parse_primary();
+                left = mul(left, right);
+            } else if (tok_eq(peek(), Tok::Slash)) {
+                next();
+                const Value right = parse_primary();
+                left = div(left, right);
+            } else if (tok_eq(peek(), Tok::Percent)) {
+                next();
+                const Value right = parse_primary();
+                left = mod(left, right);
+            } else {
+                break;
+            }
+        }
+        return left;
+    }
+    Value parse_primary() {
+        const Token t = peek();
+        if (t.kind == Tok::Number) {
+            next();
+            const std::string& n = t.text;
+            if (n.size() > 2 && n[0] == '0' && (n[1] == 'x' || n[1] == 'X')) {
+                int64_t v = 0;
+                const auto r = std::from_chars(n.data() + 2, n.data() + n.size(), v, 16);
+                if (r.ec != std::errc() || r.ptr != n.data() + n.size()) {
+                    throw ExpressionError("invalid hex number: " + n);
+                }
+                return Value::make_int(v);
+            }
+            if (n.find('.') != std::string::npos) {
+                char* end = nullptr;
+                errno = 0;
+                const double v = std::strtod(n.c_str(), &end);
+                if (errno != 0 || end != n.c_str() + n.size()) {
+                    throw ExpressionError("invalid float: " + n);
+                }
+                return Value::make_float(v);
+            }
+            int64_t v = 0;
+            const auto r = std::from_chars(n.data(), n.data() + n.size(), v);
+            if (r.ec != std::errc() || r.ptr != n.data() + n.size()) {
+                throw ExpressionError("invalid integer: " + n);
+            }
+            return Value::make_int(v);
+        }
+        if (t.kind == Tok::String) {
+            next();
+            return Value::make_string(t.text);
+        }
+        if (t.kind == Tok::Ident) {
+            next();
+            // dynamic name segments foo.(expr)
+            std::string full_name = t.text;
+            while (tok_eq(peek(), Tok::LParen)) {
+                next();
+                const Value inner = parse_expression_inner();
+                expect(Tok::RParen);
+                full_name += inner.to_string();
+                if (tok_eq(peek(), Tok::Ident)) {
+                    full_name += next().text;
+                }
+            }
+            if (const auto v = vars_->get(full_name)) return *v;
+            return Value::make_int(0); // missing variable == 0
+        }
+        if (t.kind == Tok::LParen) {
+            next();
+            const Value v = parse_expression_inner();
+            expect(Tok::RParen);
+            return v;
+        }
+        if (t.kind == Tok::Minus) {
+            next();
+            const Value v = parse_primary();
+            if (v.kind == ValueKind::Int) return Value::make_int(-v.int_val);
+            if (v.kind == ValueKind::Float) return Value::make_float(-v.float_val);
+            throw ExpressionError("unary minus requires a number");
+        }
+        throw ExpressionError("unexpected token in expression");
+    }
+    Value parse_expression_inner() { return parse_or(); }
+
+    static Value compare(const Value& a, const Value& b,
+                         bool (*fn)(double, double)) {
+        const double x = a.as_float().value_or(0.0);
+        const double y = b.as_float().value_or(0.0);
+        return Value::make_bool(fn(x, y));
+    }
+    /// Numeric view for ==/!= only: numeric kinds and numeric-looking strings.
+    static std::optional<double> number_view(const Value& v) {
+        switch (v.kind) {
+            case ValueKind::Int: return double(v.int_val);
+            case ValueKind::Float: return v.float_val;
+            case ValueKind::Bool: return v.bool_val ? 1.0 : 0.0;
+            case ValueKind::String: {
+                if (v.str_val.empty()) return std::nullopt;
+                char* end = nullptr;
+                errno = 0;
+                const double d = std::strtod(v.str_val.c_str(), &end);
+                if (errno == 0 && end == v.str_val.c_str() + v.str_val.size()) return d;
+                return std::nullopt;
+            }
+            case ValueKind::Null: return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    /// Equality is type-aware: `0 == 'ja'` must be FALSE (the iMel framework
+    /// writes `ng="$g.language == g.language_all.(t.i)"` and reads the result
+    /// as a string, so the old numeric fallback — every non-numeric string
+    /// collapsing to 0.0 — disabled *every* language button: test10 booted to
+    /// a LANGUAGE dialog with three greyed-out buttons).
+    static bool values_equal(const Value& a, const Value& b) {
+        const auto na = number_view(a);
+        const auto nb = number_view(b);
+        if (na && nb) return *na == *nb;
+        if (!na && !nb) return a.to_display() == b.to_display();
+        return false;
+    }
+    static Value add(const Value& a, const Value& b) {
+        if (a.kind == ValueKind::String) {
+            return Value::make_string(a.str_val + b.to_display());
+        }
+        if (b.kind == ValueKind::String) {
+            return Value::make_string(a.to_display() + b.str_val);
+        }
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Int) {
+            return Value::make_int(a.int_val + b.int_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Float) {
+            return Value::make_float(a.float_val + b.float_val);
+        }
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Float) {
+            return Value::make_float(double(a.int_val) + b.float_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Int) {
+            return Value::make_float(a.float_val + double(b.int_val));
+        }
+        return Value::make_int(a.as_int().value_or(0) + b.as_int().value_or(0));
+    }
+    static Value sub(const Value& a, const Value& b) {
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Int) {
+            return Value::make_int(a.int_val - b.int_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Float) {
+            return Value::make_float(a.float_val - b.float_val);
+        }
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Float) {
+            return Value::make_float(double(a.int_val) - b.float_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Int) {
+            return Value::make_float(a.float_val - double(b.int_val));
+        }
+        return Value::make_int(a.as_int().value_or(0) - b.as_int().value_or(0));
+    }
+    static Value mul(const Value& a, const Value& b) {
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Int) {
+            return Value::make_int(a.int_val * b.int_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Float) {
+            return Value::make_float(a.float_val * b.float_val);
+        }
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Float) {
+            return Value::make_float(double(a.int_val) * b.float_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Int) {
+            return Value::make_float(a.float_val * double(b.int_val));
+        }
+        return Value::make_int(a.as_int().value_or(0) * b.as_int().value_or(0));
+    }
+    static Value div(const Value& a, const Value& b) {
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Int) {
+            if (b.int_val == 0) throw ExpressionError("division by zero");
+            return Value::make_int(a.int_val / b.int_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Float) {
+            if (b.float_val == 0.0) throw ExpressionError("division by zero");
+            return Value::make_float(a.float_val / b.float_val);
+        }
+        if (a.kind == ValueKind::Int && b.kind == ValueKind::Float) {
+            if (b.float_val == 0.0) throw ExpressionError("division by zero");
+            return Value::make_float(double(a.int_val) / b.float_val);
+        }
+        if (a.kind == ValueKind::Float && b.kind == ValueKind::Int) {
+            if (b.int_val == 0) throw ExpressionError("division by zero");
+            return Value::make_float(a.float_val / double(b.int_val));
+        }
+        const int64_t r = b.as_int().value_or(0);
+        if (r == 0) throw ExpressionError("division by zero");
+        return Value::make_int(a.as_int().value_or(0) / r);
+    }
+    static Value mod(const Value& a, const Value& b) {
+        const int64_t l = a.as_int().value_or(0);
+        const int64_t r = b.as_int().value_or(0);
+        if (r == 0) throw ExpressionError("division by zero");
+        return Value::make_int(l % r);
+    }
+
+    std::vector<Token> toks_;
+    const VariableStore* vars_;
+    size_t pos_ = 0;
+};
+
+} // namespace
+
+Value ExpressionEvaluator::resolve_indirect(std::string_view name_expr) const {
+    std::string name;
+    try {
+        name = evaluate(name_expr).to_string();
+    } catch (const std::exception&) {
+        return Value::make_int(0);
+    }
+    if (const auto v = vars_->get(name)) return *v;
+    return Value::make_int(0);
+}
+
+std::string ExpressionEvaluator::expand_indirect(std::string_view expr) const {
+    std::string out;
+    size_t i = 0;
+    const size_t n = expr.size();
+    auto balanced_end = [&](size_t open) -> size_t {
+        int depth = 0;
+        bool in_str = false;
+        for (size_t k = open; k < n; ++k) {
+            const char c = expr[k];
+            if (in_str) {
+                if (c == '\'') in_str = false;
+                continue;
+            }
+            if (c == '\'') in_str = true;
+            else if (c == '(') ++depth;
+            else if (c == ')' && --depth == 0) return k + 1;
+        }
+        return n;
+    };
+    while (i < n) {
+        const char c = expr[i];
+        if (c == '\'') {
+            out.push_back(c);
+            ++i;
+            while (i < n) {
+                const char cc = expr[i++];
+                out.push_back(cc);
+                if (cc == '\'') break;
+            }
+            continue;
+        }
+        if (c == '$' && i + 1 < n && expr[i + 1] == '$') {
+            const size_t start = i + 2;
+            size_t end = start;
+            if (start < n && expr[start] == '(') {
+                end = balanced_end(start);
+            } else {
+                while (end < n &&
+                       (std::isalnum(uint8_t(expr[end])) || expr[end] == '_' ||
+                        expr[end] == '.')) {
+                    ++end;
+                }
+                while (end + 1 < n && expr[end] == '.' && expr[end + 1] == '(') {
+                    end = balanced_end(end + 1);
+                }
+            }
+            const std::string operand(expr.substr(start, end - start));
+            const Value v = resolve_indirect(operand);
+            if (v.kind == ValueKind::String) {
+                out.push_back('\'');
+                out += v.str_val;
+                out.push_back('\'');
+            } else {
+                out += v.to_display();
+            }
+            i = end;
+            continue;
+        }
+        out.push_back(c);
+        ++i;
+    }
+    return out;
+}
+
+Value ExpressionEvaluator::evaluate(std::string_view expr) const {
+    try {
+        const std::string expanded = expand_indirect(expr);
+        Parser parser(tokenize(expanded), *vars_);
+        return parser.parse();
+    } catch (const ExpressionError& e) {
+        // Carry the offending text: the bare tokenizer message ("unexpected
+        // character in expression") gives no clue which tag parameter broke.
+        throw ExpressionError(std::string(e.what()) + " [expr: " + std::string(expr) + "]");
+    }
+}
+
+Value ExpressionEvaluator::resolve_param(const std::string& value) const {
+    if (value.size() >= 2 && value[0] == '$' && value[1] == '$') {
+        return resolve_indirect(std::string_view(value).substr(2));
+    }
+    if (value.starts_with('$')) {
+        return evaluate(normalize_expr(std::string_view(value).substr(1)));
+    }
+    if (value.size() >= 2 && value.front() == '\'' && value.back() == '\'') {
+        return Value::make_string(value.substr(1, value.size() - 2));
+    }
+    // numeric text (Rust parse::<i64>/<f64> full-string semantics)
+    {
+        const char* b = value.c_str();
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(b, &end, 10);
+        if (errno == 0 && end != b && *end == '\0') return Value::make_int(int64_t(v));
+        errno = 0;
+        end = nullptr;
+        const double d = std::strtod(b, &end);
+        if (errno == 0 && end != b && *end == '\0') return Value::make_float(d);
+    }
+    return Value::make_string(value);
+}
+
+std::string ExpressionEvaluator::resolve_param_str(const std::string& value) const {
+    if (value.size() >= 2 && value[0] == '$' && value[1] == '$') {
+        const Value v = resolve_indirect(std::string_view(value).substr(2));
+        if (v.kind == ValueKind::Null) return {};
+        return v.to_string();
+    }
+    if (value.starts_with('$')) {
+        return evaluate(normalize_expr(std::string_view(value).substr(1))).to_string();
+    }
+    if (value.size() >= 2 && value.front() == '\'' && value.back() == '\'') {
+        return value.substr(1, value.size() - 2);
+    }
+    return value;
+}
+
+// ---------------------------------------------------------------------------
+// §3 instructions — tag parameter parser
+// ---------------------------------------------------------------------------
+
+std::map<std::string, std::string> parse_params(std::string_view params_str, size_t line) {
+    std::map<std::string, std::string> params;
+    size_t i = 0;
+    const size_t n = params_str.size();
+    size_t param_index = 0;
+
+    auto skip_ws = [&]() {
+        while (i < n && is_space(params_str[i])) ++i;
+    };
+
+    while (i < n) {
+        skip_ws();
+        if (i >= n) break;
+
+        // Read key up to '=' or whitespace.
+        const size_t key_start = i;
+        while (i < n && params_str[i] != '=' && !is_space(params_str[i])) ++i;
+        std::string key(params_str.substr(key_start, i - key_start));
+        if (key.empty()) break;
+
+        skip_ws();
+
+        if (i >= n || params_str[i] != '=') {
+            // No '=': positional value.
+            params[std::to_string(param_index)] = std::move(key);
+            ++param_index;
+            continue;
+        }
+        ++i; // consume '='
+        skip_ws();
+
+        std::string value;
+        if (i < n && params_str[i] == '"') {
+            ++i; // opening quote
+            bool closed = false;
+            while (i < n) {
+                const char c = params_str[i++];
+                if (c == '\\' && i < n) {
+                    // decode_asb escapes 值内 `"`/`\` 为 \" / \\,并把真实换行
+                    // 写成 \n / \r;这里对称还原。其它 \x 组合保持字面(如 Lua
+                    // 源码里的 \n 两字符序列先被解码成 \\n,再还原为 \n)。
+                    const char nx = params_str[i];
+                    if (nx == '"' || nx == '\\' || nx == 'n' || nx == 'r') {
+                        value.push_back(nx == 'n' ? '\n' : nx == 'r' ? '\r' : nx);
+                        ++i;
+                    } else {
+                        value.push_back(c);
+                    }
+                    continue;
+                }
+                if (c == '"') {
+                    closed = true;
+                    break;
+                }
+                value.push_back(c);
+            }
+            if (!closed) throw ParseError(line, "unterminated quote");
+        } else {
+            while (i < n && !is_space(params_str[i])) value.push_back(params_str[i++]);
+        }
+        params[std::move(key)] = std::move(value);
+        ++param_index;
+    }
+    return params;
+}
+
+// ---------------------------------------------------------------------------
+// §4 script text — .iet/.ast parser: labels, tags, [lua] blocks
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string trim(std::string_view s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && is_space(s[b])) ++b;
+    while (e > b && is_space(s[e - 1])) --e;
+    return std::string(s.substr(b, e - b));
+}
+
+struct Segment {
+    bool is_tag;     // tag: interior text (no brackets); text: story text
+    std::string text;
+};
+
+// Applies this language's comment rules to one raw line, removing comment material from its code content: - "//" comments to end of line, r...
+std::string strip_line_comments(std::string_view raw, size_t line_no,
+                                bool& in_block, size_t& block_line) {
+    std::string out;
+    if (in_block) {
+        // Opaque block content: skip everything up to the first "*/".
+        const size_t close = raw.find("*/");
+        if (close == std::string_view::npos) return out;
+        in_block = false;
+        raw = raw.substr(close + 2); // code after the closer starts fresh
+        if (raw.empty()) return out;
+    }
+    bool in_tag = false;
+    bool in_quote = false;
+    bool fresh = true;         // comment markers allowed here (text-run start)
+    bool line_ws_only = true;  // only whitespace emitted so far on this line
+    size_t i = 0;
+    const size_t len = raw.size();
+    while (i < len) {
+        const char c = raw[i];
+        if (c == '/' && !in_tag && i + 1 < len &&
+            (raw[i + 1] == '/' || raw[i + 1] == '*') && fresh) {
+            if (raw[i + 1] == '/') {
+                return out; // line comment: the rest of the line is dropped
+            }
+            // "/*" block comment; find its closer (no nesting).
+            const size_t close = raw.find("*/", i + 2);
+            if (close == std::string_view::npos) {
+                if (line_ws_only) {
+                    in_block = true; // may span the following lines
+                    block_line = line_no;
+                }
+                return out; // (else) unclosed inline block ends at EOL
+            }
+            i = close + 2;
+            fresh = true; // content after the comment starts a fresh run
+            continue;
+        }
+        out.push_back(c);
+        if (c == '[' && !in_tag) {
+            in_tag = true;
+            line_ws_only = false;
+        } else if (c == ']' && in_tag && !in_quote) {
+            in_tag = false;
+            fresh = true; // text run starts after the tag
+        } else if (c == '"' && in_tag) {
+            in_quote = !in_quote;
+        } else if (!in_tag && !is_space(c)) {
+            fresh = false;
+            line_ws_only = false;
+        }
+        ++i;
+    }
+    return out;
+}
+
+// Mirrors  split_line_segments: splits a line into tag/text pieces.
+// Quotes inside tags protect '[' and ']'; an unterminated "[..." tail is
+// kept as story text with the bracket restored.
+std::vector<Segment> split_line_segments(std::string_view line) {
+    std::vector<Segment> segments;
+    std::string current;
+    bool in_tag = false;
+    bool in_quote = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (ch == '\\' && in_tag && in_quote && i + 1 < line.size()) {
+            // 引号内反斜杠转义(decode_asb 把值里的 `"`/`\` 写成 \" / \\):
+            // 转义字符原样保留,不切换引号状态,后面的 ] 也不会被提前关闭。
+            current.push_back(ch);
+            current.push_back(line[++i]);
+        } else if (ch == '"' && in_tag) {
+            in_quote = !in_quote;
+            current.push_back(ch);
+        } else if (ch == '[' && !in_tag) {
+            if (!current.empty()) {
+                segments.push_back({false, std::move(current)});
+                current.clear();
+            }
+            in_tag = true;
+        } else if (ch == ']' && in_tag && !in_quote) {
+            segments.push_back({true, std::move(current)});
+            current.clear();
+            in_tag = false;
+        } else {
+            current.push_back(ch);
+        }
+    }
+    if (!current.empty()) {
+        if (in_tag) current.insert(current.begin(), '['); // restore bracket
+        segments.push_back({false, std::move(current)});
+    }
+    return segments;
+}
+
+// True when the line ends inside an unclosed "[...]" tag (quotes protect brackets). The framework spreads long tags over several lines: [ex...
+bool has_unclosed_tag(std::string_view line) {
+    bool in_tag = false;
+    bool in_quote = false;
+    bool escaped = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (in_tag && in_quote && escaped) {
+            escaped = false;
+            continue;
+        }
+        if (in_tag && in_quote && c == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (c == '"' && in_tag) {
+            in_quote = !in_quote;
+        } else if (!in_tag && c == '[') {
+            in_tag = true;
+        } else if (in_tag && !in_quote && c == ']') {
+            in_tag = false;
+        }
+    }
+    return in_tag;
+}
+
+// Continuation line of a multi-line tag: drop "//" comments that sit outside
+// quotes (the framework annotates CSV parameter lines that way), then trim.
+std::string strip_tag_continuation(std::string_view raw) {
+    std::string out;
+    bool in_quote = false;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (c == '"') {
+            in_quote = !in_quote;
+            out.push_back(c);
+            continue;
+        }
+        if (!in_quote && c == '/' && i + 1 < raw.size() && raw[i + 1] == '/') break;
+        out.push_back(c);
+    }
+    return trim(out);
+}
+
+std::vector<std::string_view> split_lines(std::string_view content) {
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos <= content.size()) {
+        const size_t nl = content.find('\n', pos);
+        const size_t end = nl == std::string_view::npos ? content.size() : nl;
+        std::string_view line = content.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        lines.push_back(line);
+        pos = nl == std::string_view::npos ? content.size() + 1 : nl + 1;
+    }
+    return lines;
+}
+
+} // namespace
+
+// --------------------------------------------------------------------------- §4b Script-input preprocessor ([&scpsupport] / [&autoinsert]...
+struct PreprocRules {
+    std::string linehead;
+    std::string lineend;
+    std::string blankline;
+    // [&linetag]: lines that are COMMANDS, not prose ("#立ち絵表示 a,b,c").
+    bool linetag = false;
+    std::string linetag_prefix;
+    struct CharRule {
+        std::string ch;      // empty = the line break itself (scenario text)
+        std::string command;
+    };
+    std::vector<CharRule> chars;
+    bool empty() const {
+        return linehead.empty() && lineend.empty() && blankline.empty() && chars.empty();
+    }
+};
+
+// Turn a directive's `command="[a][b x=y]"` payload into real instructions.
+void append_preproc_commands(Script& out, const std::string& command, size_t line_num) {
+    if (command.empty()) return;
+    for (const Segment& seg : split_line_segments(command)) {
+        if (!seg.is_tag) continue;
+        const std::string inner = trim(seg.text);
+        size_t sp = 0;
+        while (sp < inner.size() && !is_space(inner[sp])) ++sp;
+        const std::string tag = inner.substr(0, sp);
+        if (tag.empty()) continue;
+        Instruction ins;
+        ins.tag = tag;
+        ins.params = parse_params(trim(std::string_view(inner).substr(sp)), line_num);
+        ins.line = line_num;
+        out.instructions.push_back(std::move(ins));
+    }
+}
+
+// Apply one source line made only of "&" directives. Returns true when the
+// line was consumed by the preprocessor (it then emits no instruction).
+bool apply_preproc_line(const std::string& line, PreprocRules& pre, size_t line_num) {
+    const auto segs = split_line_segments(line);
+    if (segs.empty()) return false;
+    bool any = false;
+    for (const Segment& seg : segs) {
+        if (!seg.is_tag) {
+            if (!trim(seg.text).empty()) return false; // prose on the line
+            continue;
+        }
+        const std::string inner = trim(seg.text);
+        if (inner.empty() || inner[0] != '&') return false;
+        size_t sp = 0;
+        while (sp < inner.size() && !is_space(inner[sp])) ++sp;
+        const std::string tag = inner.substr(0, sp);
+        const auto p = parse_params(trim(std::string_view(inner).substr(sp)), line_num);
+        const auto get = [&p](const char* key) {
+            const auto it = p.find(key);
+            return it == p.end() ? std::string() : it->second;
+        };
+        if (tag == "&autoinsert") {
+            const std::string target = get("target");
+            const std::string command = get("command");
+            if (target == "linehead") pre.linehead = command;
+            else if (target == "lineend") pre.lineend = command;
+            else if (target == "blankline") pre.blankline = command;
+        } else if (tag == "&linetag") {
+            const std::string allow = get("allow");
+            pre.linetag = (allow.empty() || allow != "0");
+            pre.linetag_prefix = get("prefix");
+        } else if (tag == "&scpsupport") {
+            const std::string mode = get("mode");
+            if (mode == "init") {
+                pre.chars.clear();
+            } else if (mode == "add" || mode == "addsp") {
+                PreprocRules::CharRule rule;
+                rule.ch = get("char");
+                rule.command = get("command");
+                if (!rule.command.empty()) pre.chars.push_back(std::move(rule));
+            }
+        }
+        any = true;
+    }
+    return any;
+}
+
+Script Script::parse(const std::string& name, std::string_view content) {
+    Script out;
+    out.name = name;
+
+    const auto lines = split_lines(content);
+    size_t line_idx = 0;
+    const size_t n = lines.size();
+
+    // State of a "/*" block comment opened at the start of a line; such a
+    // block may span any number of raw lines until its "*/".
+    bool in_block = false;
+    size_t block_line = 0;
+
+    // Load-time input-support rules for THIS script (see §4b). Empty until the
+    // script itself registers one, so every other title parses unchanged.
+    PreprocRules pre;
+    size_t current_line_num = 0;
+    // A "scenario text line" is one that carries narrative text somewhere on
+    // it. Tag-only command rows ([背景]/[イベントCG]/[printlang]…) are NOT
+    // text lines: the original preprocessor does not decorate them with
+    // [onlinehead]/[onlineend] (macro bodies call [onlinehead_check] when they
+    // need it). Multi-line tag rows are tag rows too.
+    auto has_scenario_text = [](const std::string& s) {
+        if (has_unclosed_tag(s)) return false;
+        for (const Segment& seg : split_line_segments(s)) {
+            if (!seg.is_tag && !trim(seg.text).empty()) return true;
+        }
+        return false;
+    };
+    // Append the line's tail decorators: [&scpsupport] char rules first, then
+    // [&autoinsert target="lineend"] payload (text lines only).
+    auto decorate_tail = [&](const std::string& source_line) {
+        if (pre.chars.empty() && pre.lineend.empty()) return;
+        // Where the rules fire: a `char` rule matches the trailing scenario
+        // text; a rule without `char` matches the line break of a text line.
+        bool tail_is_text = false;
+        std::string tail_text;
+        const auto segs = split_line_segments(source_line);
+        if (!segs.empty() && !segs.back().is_tag) {
+            tail_text = std::string(trim(segs.back().text));
+            tail_is_text = !tail_text.empty();
+        }
+        for (const auto& rule : pre.chars) {
+            const bool fire = rule.ch.empty()
+                                  ? tail_is_text
+                                  : (tail_is_text && tail_text.size() >= rule.ch.size() &&
+                                     tail_text.compare(tail_text.size() - rule.ch.size(),
+                                                       rule.ch.size(), rule.ch) == 0);
+            if (fire) append_preproc_commands(out, rule.command, current_line_num);
+        }
+        if (!pre.lineend.empty() && has_scenario_text(source_line))
+            append_preproc_commands(out, pre.lineend, current_line_num);
+    };
+
+    while (line_idx < n) {
+        // Pull the next effective line: blank, ";"-prefixed and comment
+        // content (including whole "/* ... */" blocks) is consumed here, so
+        // the remaining `line` holds code only. A block closer may leave
+        // code on the same raw line, which is processed below.
+        std::string line;
+        while (true) {
+            if (line_idx >= n) break;
+            const std::string_view raw = lines[line_idx];
+            line = trim(strip_line_comments(raw, line_idx + 1, in_block,
+                                            block_line));
+            if (line.empty()) {
+                // A genuinely empty source line is the scenario's paragraph
+                // break, which [&autoinsert target="blankline"] decorates.
+                // Comment-only lines and block-comment interiors are not.
+                // The empty element produced by a trailing newline is not a
+                // paragraph break.
+                if (trim(raw).empty() && !pre.blankline.empty() && !in_block &&
+                    line_idx + 1 < n) {
+                    current_line_num = line_idx + 1;
+                    append_preproc_commands(out, pre.blankline, current_line_num);
+                }
+                ++line_idx;
+                continue;
+            }
+            break;
+        }
+        if (line.empty()) break; // content exhausted (unterminated block throws below)
+        const size_t line_num = line_idx + 1;
+        current_line_num = line_num;
+
+        if (line.starts_with(';')) { // ";" full-line comment
+            ++line_idx;
+            continue;
+        }
+        if (line[0] == '*') {
+            const std::string label = trim(std::string_view(line).substr(1));
+            if (!label.empty()) out.labels[label] = out.instructions.size();
+            ++line_idx;
+            continue;
+        }
+
+        // "&" directives configure the decorators and never reach the
+        // instruction stream.
+        if (apply_preproc_line(line, pre, line_num)) {
+            ++line_idx;
+            continue;
+        }
+        // [&autoinsert target="linehead"] 是**剧情行的行头装饰**，不是每行都有。
+        // 原版 preprocessor 只把 [onlinehead] 插在有叙事文字的行前；以标签开头
+        // 的命令行（[背景]/[イベントCG]/[printlang]…）靠宏内部的
+        // [onlinehead_check] 自己补。以前这里对每一行都插，于是紧跟标签行的
+        // 空行会看到 onlinehead=1 / onlineend=0，onblankline 先补 onlineend
+        // （顺手把 scpstat 置回 normal），再据此多插一次 `[@]` 页停——表现就是
+        // 换 CG 后消息窗已隐藏，还要再点一下才推进（test10 开头）。
+        if (!pre.linehead.empty() && has_scenario_text(line))
+            append_preproc_commands(out, pre.linehead, line_num);
+
+        // [&linetag] command row: "<prefix>tag p0,p1,...". The command name
+        // ends at the first blank, the rest is a CSV of positional arguments
+        // whose names come from tag.ini (expanded at execution time).
+        if (pre.linetag) {
+            const bool prefixed = !pre.linetag_prefix.empty() &&
+                                  std::string_view(line).starts_with(pre.linetag_prefix);
+            const bool bare = pre.linetag_prefix.empty() && !line.empty() &&
+                              ((line[0] >= '0' && line[0] <= '9') ||
+                               (line[0] >= 'A' && line[0] <= 'Z') ||
+                               (line[0] >= 'a' && line[0] <= 'z'));
+            if (prefixed || bare) {
+                Instruction ins;
+                ins.kind = Instruction::Kind::LineTag;
+                ins.params["text"] = line.substr(prefixed ? pre.linetag_prefix.size() : 0);
+                ins.line = line_num;
+                out.instructions.push_back(std::move(ins));
+                ++line_idx;
+                decorate_tail(line);
+                continue;
+            }
+        }
+
+        // Multi-line tag: keep pulling raw lines until the bracket closes.
+        // Consumed count is tracked so the outer loop does not skip or
+        // re-read them; an unterminated tail falls back to the old
+        // "unclosed [ is story text" behaviour for the first line only.
+        bool consumed_extra_lines = false;
+        if (has_unclosed_tag(line)) {
+            const size_t first_line_idx = line_idx;
+            std::string joined = line;
+            size_t look = line_idx + 1;
+            bool closed = false;
+            while (look < n && look < first_line_idx + 64) {
+                const std::string cont = strip_tag_continuation(lines[look]);
+                if (!cont.empty()) {
+                    joined.push_back(' ');
+                    joined += cont;
+                }
+                ++look;
+                if (!has_unclosed_tag(joined)) {
+                    closed = true;
+                    break;
+                }
+            }
+            if (closed) {
+                line = trim(joined);
+                line_idx = look; // already points past the closing line
+                consumed_extra_lines = true;
+            }
+        }
+
+        if (line.find('[') != std::string::npos) {
+            bool lua_consumed = false;
+            for (const auto& seg : split_line_segments(line)) {
+                if (!seg.is_tag) {
+                    const std::string text = trim(seg.text);
+                    if (text.empty()) continue;
+                    Instruction ins;
+                    ins.kind = Instruction::Kind::Text; // not a reserved tag name
+                    ins.params["text"] = text;
+                    ins.line = line_num;
+                    out.instructions.push_back(std::move(ins));
+                    continue;
+                }
+                const std::string inner = trim(seg.text);
+                if (inner == "lua") {
+                    // Collect raw lines until "[/lua]" (content preserved).
+                    std::string lua_code;
+                    ++line_idx;
+                    bool found_end = false;
+                    while (line_idx < n) {
+                        const std::string lua_line = trim(lines[line_idx]);
+                        if (lua_line == "[/lua]") {
+                            found_end = true;
+                            ++line_idx;
+                            break;
+                        }
+                        if (!lua_code.empty()) lua_code.push_back('\n');
+                        lua_code.append(lines[line_idx]);
+                        ++line_idx;
+                    }
+                    if (!found_end) throw ParseError(line_num, "missing [/lua] end marker");
+                    Instruction ins;
+                    ins.kind = Instruction::Kind::LuaBlock; // not a reserved tag name
+                    ins.params["code"] = std::move(lua_code);
+                    ins.line = line_num;
+                    out.instructions.push_back(std::move(ins));
+                    lua_consumed = true;
+                    break; // [/lua] terminates the rest of the tag line
+                }
+
+                size_t sp = 0;
+                while (sp < inner.size() && !is_space(inner[sp])) ++sp;
+                const std::string tag = inner.substr(0, sp);
+                if (tag.empty()) {
+                    throw ParseError(line_num, "empty tag");
+                }
+                Instruction ins;
+                ins.tag = tag;
+                ins.params = parse_params(trim(std::string_view(inner).substr(sp)), line_num);
+                ins.line = line_num;
+                out.instructions.push_back(std::move(ins));
+            }
+            if (!lua_consumed && !consumed_extra_lines) ++line_idx;
+            decorate_tail(line);
+            continue;
+        }
+
+        Instruction ins;
+        ins.kind = Instruction::Kind::Text; // not a reserved tag name
+        ins.params["text"] = line;
+        ins.line = line_num;
+        out.instructions.push_back(std::move(ins));
+        decorate_tail(line);
+        ++line_idx;
+    }
+    if (in_block) {
+        throw ParseError(block_line, "unterminated block comment");
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// §5 ASB decoder — binary script -> Artemis text
+// ---------------------------------------------------------------------------
+
+namespace {
+
+class Reader {
+public:
+    explicit Reader(const std::vector<uint8_t>& d, size_t start) : data_(d), pos_(start) {}
+    size_t remaining() const { return data_.size() - pos_; }
+    uint8_t u8() {
+        if (pos_ >= data_.size()) throw AsbError("unexpected end of file");
+        return data_[pos_++];
+    }
+    uint32_t u32() {
+        if (remaining() < 4) throw AsbError("unexpected end of file (u32)");
+        const uint32_t v = uint32_t(data_[pos_]) | (uint32_t(data_[pos_ + 1]) << 8) |
+                           (uint32_t(data_[pos_ + 2]) << 16) |
+                           (uint32_t(data_[pos_ + 3]) << 24);
+        pos_ += 4;
+        return v;
+    }
+    std::string cstring(uint32_t len) {
+        // mkmh 等新作 asb 的条目值可携带大段内嵌脚本(实测 5KB+);上限只作
+        // 防错(长度字段损坏),remaining 检查已兜底,放宽到 1MB。
+        if (len > (1u << 20)) throw AsbError("string too long in ASB");
+        if (remaining() < size_t(len) + 1) throw AsbError("unexpected end of file (string)");
+        std::string s(reinterpret_cast<const char*>(data_.data() + pos_), len);
+        pos_ += len;
+        if (data_[pos_] != 0) throw AsbError("missing NUL after ASB string");
+        ++pos_;
+        return s;
+    }
+
+private:
+    const std::vector<uint8_t>& data_;
+    size_t pos_ = 0;
+};
+
+} // namespace
+
+namespace {
+/// mkmh 等新作 ASB 会把编译期元信息以 \x0b (VT) 前缀编进条目名/参数键
+/// (实测 "\x0bgoto"、"\x0bindex")。文本层把它们当普通名/键,解码时去掉
+/// 前缀即可(值不受影响)。
+std::string strip_vt(std::string s) {
+    if (!s.empty() && s[0] == '\x0b') s.erase(0, 1);
+    return s;
+}
+} // namespace
+
+std::string decode_asb(const std::vector<uint8_t>& data) {
+    if (data.size() < 9) throw AsbError("ASB file too short");
+    if (!(data[0] == 'A' && data[1] == 'S' && data[2] == 'B' && data[3] == 0)) {
+        throw AsbError("bad ASB magic");
+    }
+    Reader r(data, 4);
+    r.u8(); // flag
+    const uint32_t total = r.u32();
+    std::string out;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (r.remaining() < 8) throw AsbError("ASB entry header truncated");
+        const uint32_t type = r.u32();
+        const uint32_t name_len = r.u32();
+        const std::string name = strip_vt(r.cstring(name_len));
+        if (type == 1) {
+            out += "*" + name + "\n";
+        } else if (type == 0) {
+            r.u32(); // serial (discarded)
+            const uint32_t param_count = r.u32();
+            std::string tag = "[" + name;
+            for (uint32_t j = 0; j < param_count; ++j) {
+                if (r.remaining() < 8) throw AsbError("ASB param header truncated");
+                const uint32_t kl = r.u32();
+                const std::string key = strip_vt(r.cstring(kl));
+                const uint32_t vl = r.u32();
+                const std::string val = r.cstring(vl);
+                tag += " ";
+                tag += key;
+                tag += "=\"";
+                for (const char c : val) {
+                    // 值内 `"`/`\` 转义为 \" / \\;真实换行转义为 \n/\r,
+                    // 否则会把标签行劈成两行(实测 macro.iet message 值含
+                    // CRLF)。解析端 (parse_params) 对称地还原。
+                    if (c == '"' || c == '\\') {
+                        tag.push_back('\\');
+                        tag.push_back(c);
+                    } else if (c == '\n') {
+                        tag += "\\n";
+                    } else if (c == '\r') {
+                        tag += "\\r";
+                    } else {
+                        tag.push_back(c);
+                    }
+                }
+                tag += "\"";
+            }
+            tag += "]";
+            out += tag + "\n";
+        } else {
+            throw AsbError("unknown ASB entry type " + std::to_string(type));
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// §6 interpreter — execution, waits, tag dispatch, Lua hooks
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// ---- depth scans (mirror tags/ + interpreter helpers) ---------
+
+/// Next [elseif]/[else]/[/if] at depth 0 after `from` (exclusive).
+std::optional<size_t> find_else_elseif_or_endif(const Script& script, size_t from) {
+    int depth = 0;
+    for (size_t i = from + 1; i < script.instructions.size(); ++i) {
+        const std::string& tag = script.instructions[i].tag;
+        if (tag == "if") {
+            ++depth;
+        } else if (tag == "/if") {
+            if (depth == 0) return i;
+            --depth;
+        } else if (depth == 0 && (tag == "elseif" || tag == "else")) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+/// [/if] matching the [elseif]/[else] at `from`.
+std::optional<size_t> find_matching_endif(const Script& script, size_t from) {
+    int depth = 1;
+    for (size_t i = from + 1; i < script.instructions.size(); ++i) {
+        const std::string& tag = script.instructions[i].tag;
+        if (tag == "if") {
+            ++depth;
+        } else if (tag == "/if") {
+            --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return std::nullopt;
+}
+
+/// [/loop] matching the [loop] at `from`.
+std::optional<size_t> find_endloop(const Script& script, size_t from) {
+    int depth = 0;
+    for (size_t i = from + 1; i < script.instructions.size(); ++i) {
+        const std::string& tag = script.instructions[i].tag;
+        if (tag == "loop") {
+            ++depth;
+        } else if (tag == "/loop") {
+            if (depth == 0) return i;
+            --depth;
+        }
+    }
+    return std::nullopt;
+}
+
+/// [loop] matching the [/loop] at `from` (scan backward).
+std::optional<size_t> find_loop_start(const Script& script, size_t from) {
+    int depth = 0;
+    for (size_t i = from; i-- > 0;) {
+        const std::string& tag = script.instructions[i].tag;
+        if (tag == "/loop") {
+            ++depth;
+        } else if (tag == "loop") {
+            if (depth == 0) return i;
+            --depth;
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace (scan helpers)
+
+namespace {
+
+/// Tags the engine dispatches natively (registry + special cases).
+bool is_builtin_tag(const std::string& tag) {
+    static const char* kBuiltins[] = {
+        "jump",  "goto",   "call",   "return", "stop",   "wt",    "wt0",     "wait",
+        "exkey",
+        "@",     "var",    "if",     "elseif", "else",  "/if",     "loop",  "/loop",
+        "lua",   "reset", "exit",   "gotitle", "yesno", "dialog", "calllua",
+        "forcedcalllua", "macroadd", "execcsv",
+        "macrodel", "tag", "trans",
+    };
+    for (const char* b : kBuiltins) {
+        if (tag == b) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+const Script* Interpreter::get_script(const std::string& name) const {
+    const auto it = scripts_.find(name);
+    return it == scripts_.end() ? nullptr : &it->second;
+}
+
+void Interpreter::note_text_position() {
+    if (!current_script_name_) return;
+    const bool already = note_text_line(*current_script_name_, current_line_);
+    variables_.set("s.status.alreadyread", Value::make_int(already ? 1 : 0));
+}
+
+bool Interpreter::note_text_line(const std::string& script, size_t line) {
+    if (script.empty() || line > 0xFFFFFFFFull) return false;
+    auto& lines = read_lines_[script];
+    const auto key = static_cast<uint32_t>(line);
+    const bool already = lines.count(key) > 0;
+    lines.insert(key);
+    return already;
+}
+
+bool Interpreter::has_read_line(const std::string& script, size_t line) const {
+    const auto it = read_lines_.find(script);
+    return it != read_lines_.end() && it->second.count(static_cast<uint32_t>(line)) > 0;
+}
+
+void Interpreter::set_read_lines(std::map<std::string, std::set<uint32_t>> lines) {
+    read_lines_ = std::move(lines);
+}
+
+void Interpreter::merge_read_lines(
+    const std::map<std::string, std::vector<uint32_t>>& lines) {
+    for (const auto& [script, rows] : lines) {
+        if (script.empty()) continue;
+        auto& dst = read_lines_[script];
+        dst.insert(rows.begin(), rows.end());
+    }
+}
+
+void Interpreter::load_script(const std::string& name, std::string_view text) {
+    Script script = Script::parse(name, text);
+    // [lua] blocks execute once at load, in order (Artemis semantics).
+    for (size_t i = 0; i < script.instructions.size(); ++i) {
+        const auto& ins = script.instructions[i];
+        if (ins.kind != Instruction::Kind::LuaBlock) continue;
+        const auto key = std::make_pair(name, i);
+        if (executed_lua_blocks_.count(key)) continue;
+        if (!hooks_.run_lua_block) continue; // engine not wired; defer (补跑 at step)
+        const std::string* code = ins.get("code");
+        hooks_.run_lua_block(code ? *code : "", name, i);
+        executed_lua_blocks_[key] = true;
+    }
+    scripts_[name] = std::move(script);
+}
+
+void Interpreter::load_file(const std::string& name, const std::vector<uint8_t>& bytes) {
+    if (bytes.size() >= 4 && bytes[0] == 'A' && bytes[1] == 'S' && bytes[2] == 'B' &&
+        bytes[3] == 0) {
+        // ASB -> text -> regular parser
+        const std::string decoded = decode_asb(bytes);
+        load_script(name, decoded);
+        return;
+    }
+    const std::string text = util::decode_to_utf8(
+        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+        config_.charset);
+    load_script(name, text);
+}
+
+void Interpreter::load_external_script(const std::string& file) {
+    if (scripts_.count(file)) return;
+    if (!hooks_.file_loader) {
+        throw ScriptError("script-not-found", "no file loader wired; cannot load " + file);
+    }
+    auto bytes = hooks_.file_loader(file);
+    if (!bytes) {
+        throw ScriptError("script-not-found", "file not found: " + file);
+    }
+    load_file(file, *bytes);
+}
+
+std::vector<Instruction> Interpreter::take_tag_queue() {
+    std::vector<Instruction> out;
+    out.swap(tag_queue_);
+    return out;
+}
+
+void Interpreter::restore_tag_queue(std::vector<Instruction> pending) {
+    // Anything still queued (tags generated by the flushed handler) keeps its
+    // position in FRONT of the restored pending continuation (
+    // fire_save_handler_and_flush: generated_leftovers.extend(pending)).
+    std::vector<Instruction> leftovers;
+    leftovers.swap(tag_queue_);
+    tag_queue_ = std::move(leftovers);
+    tag_queue_.insert(tag_queue_.end(), pending.begin(), pending.end());
+}
+
+bool Interpreter::try_load_script(const std::string& file, std::string* error) {
+    if (file.empty() || scripts_.count(file)) return true;
+    try {
+        load_external_script(file);
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = e.what();
+        return false;
+    }
+}
+
+const std::vector<std::string>& Interpreter::line_tag_params(const std::string& tag) {
+    static const std::vector<std::string> kEmpty;
+    if (!line_tags_loaded_) {
+        line_tags_loaded_ = true;
+        const auto& loader = hooks_.file_loader;
+        std::optional<std::vector<uint8_t>> bytes;
+        if (loader) {
+            bytes = loader("tag.ini");
+            if (!bytes) bytes = loader("system/tag.ini");
+        }
+        if (bytes && !bytes->empty()) {
+            const std::string text(bytes->begin(), bytes->end());
+            std::string section;
+            for (const std::string_view raw : split_lines(text)) {
+                const std::string line = trim(raw);
+                if (line.empty() || line.front() == ';') continue;
+                if (line.front() == '[') {
+                    const size_t close = line.find(']');
+                    section = trim(std::string_view(line).substr(
+                        1, close == std::string::npos ? std::string::npos : close - 1));
+                    auto& cols = line_tags_[section];
+                    cols.clear();
+                    continue;
+                }
+                // "index=name" — the column order for that command.
+                const size_t eq = line.find('=');
+                if (section.empty() || eq == std::string::npos) continue;
+                const std::string index_text = trim(std::string_view(line).substr(0, eq));
+                const std::string name = trim(std::string_view(line).substr(eq + 1));
+                if (name.empty()) continue;
+                auto& cols = line_tags_[section];
+                size_t index = 0;
+                try {
+                    index = size_t(std::stoul(index_text));
+                } catch (const std::exception&) {
+                    continue;
+                }
+                if (cols.size() <= index) cols.resize(index + 1);
+                cols[index] = name;
+            }
+        }
+    }
+    const auto it = line_tags_.find(tag);
+    return it == line_tags_.end() ? kEmpty : it->second;
+}
+
+void Interpreter::restore_position(const std::string& script, size_t line,
+                                   const std::vector<CallFrame> stack) {
+    if (!script.empty() && !scripts_.count(script)) {
+        load_external_script(script);
+    }
+    if (script.empty()) {
+        current_script_name_.reset();
+    } else {
+        current_script_name_ = script;
+    }
+    current_line_ = line;
+    call_stack_ = stack;
+    stable_script_ = script;
+    stable_line_ = line;
+    queue_stack_.clear(); // 帧被整体替换，旧的每层队列不再有意义
+    arrived_by_jump_ = false;
+    last_wait_from_queue_ = false;
+    macro_param_saves_.clear();
+}
+
+bool Interpreter::resolve_label_from(const std::string& context, const std::string& label,
+                                     std::string* file, size_t* line) const {
+    if (label.empty()) return false;
+    const auto try_script = [&](const std::string& name) -> bool {
+        if (name.empty()) return false;
+        const auto it = scripts_.find(name);
+        if (it == scripts_.end()) return false;
+        const auto found = it->second.get_label_line(label);
+        if (!found) return false;
+        if (file) *file = name;
+        if (line) *line = *found;
+        return true;
+    };
+    // [1] 发起这条 tag 的脚本（排队 tag 的 origin / 内联 tag 的当前脚本）。
+    //     同文件内的 label 永远是第一优先。
+    if (try_script(context)) return true;
+    // [3] 框架命名空间：iMel 的 config.iet 与 config_*.iet 是一组**共享标签**
+    //     的页面（config_s.iet 顶部注释「config.iet 必須」），并直接
+    //     `[call label="mw_reprop"]`。这些 label 只存在于 config.iet，属于
+    //     框架自己的跨页命名空间，所以按文件名稳定排序扫一遍框架脚本。
+    //     剧情脚本不参与 —— 剧情缺 label 必须是可见的作者错误。
+    for (const auto& [name, script] : scripts_) {
+        (void)script;
+        if (!oa::runtime::is_framework_script(name)) continue;
+        if (try_script(name)) {
+            static std::set<std::string> logged;
+            if (logged.insert(label + "\x1f" + name).second) {
+                std::fprintf(stderr, "[label] '%s' resolved in the framework namespace: %s\n",
+                             label.c_str(), name.c_str());
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Interpreter::resolve_label(const std::string& label, std::string* file,
+                                size_t* line) const {
+    return resolve_label_from(current_script_name_ ? *current_script_name_ : std::string(), label,
+                              file, line);
+}
+
+bool Interpreter::begin_handler_frame() {
+    if (!current_script_name_) return false;
+    if (in_handler_frame()) return false; // 嵌套派发由外层会话负责
+    // 会话帧是 ReturnStack 的把手，不是执行上下文的边界：它共享当前这一层
+    // 的停驻（处理函数是同层回调，不是从脚本位置发起的调用），所以不通知
+    // 宿主压上下文。
+    call_stack_.push_back(
+        CallFrame{*current_script_name_, current_line_, 0, /*synthetic=*/true});
+    return true;
+}
+
+void Interpreter::end_handler_frame() {
+    if (in_handler_frame()) call_stack_.pop_back();
+}
+
+bool Interpreter::handler_return_now() {
+    // 最内层的合成帧就是这次会话的入口；它上面的一切（处理函数里 [call] 压的
+    // 帧）都属于这次会话，一起收掉，光标回到会话入口。
+    size_t idx = call_stack_.size();
+    for (size_t i = call_stack_.size(); i-- > 0;) {
+        if (call_stack_[i].synthetic) { idx = i; break; }
+    }
+    if (idx == call_stack_.size()) {
+        // 没有会话帧：这是 Lua `tags.<tag>` 处理器里的 `ReturnStack()`
+        // （test13 的 `load_broken save`）。原版 e:tag{"return"} 在这里就是
+        // **立即**弹一帧；排队执行的话，同一个处理器随后排的
+        // `[call ui.asb return_ui]` 会把回程点记在当前（UI）脚本上 ——
+        // 收尾链于是停死在 `ui.asb` 的 `[stop]`，玩家看到"存档后点不动"。
+        if (!in_lua_tag_handler_ || call_stack_.empty()) return false;
+        const CallFrame frame = call_stack_.back();
+        call_stack_.pop_back();
+        restore_frame_queue();
+        restore_macro_params(call_stack_.size() + 1);
+        // 先把光标落到返回点，再通知宿主弹帧：宿主按"当前行 == 停驻 owner 行"
+        // 判定外层停驻是否属于这一帧（pop_park_context），顺序反了会把属于
+        // 剧情页的停驻当成过期丢掉。
+        current_script_name_ = frame.script;
+        current_line_ = frame.return_line;
+        arrived_by_jump_ = true;
+        if (hooks_.frame_popped) (void)hooks_.frame_popped();
+        return true;
+    }
+    while (call_stack_.size() > idx + 1) {
+        call_stack_.pop_back();
+        restore_frame_queue();
+        restore_macro_params(call_stack_.size() + 1);
+        if (hooks_.frame_popped) (void)hooks_.frame_popped();
+    }
+    const CallFrame entry = call_stack_.back();
+    call_stack_.pop_back();
+    current_script_name_ = entry.script;
+    current_line_ = entry.return_line;
+    arrived_by_jump_ = true;
+    return true;
+}
+
+void Interpreter::start(const std::string& script, std::string_view label) {
+    const auto it = scripts_.find(script);
+    if (it == scripts_.end()) {
+        throw ScriptError("script-not-found", "script not loaded: " + script);
+    }
+    const auto line = it->second.get_label_line(label);
+    if (!line) {
+        throw ScriptError("label", "label not found: " + std::string(label));
+    }
+    current_script_name_ = script;
+    current_line_ = *line;
+    call_stack_.clear();
+    queue_stack_.clear();
+    arrived_by_jump_ = false;
+    stable_script_ = script;
+    stable_line_ = *line;
+    macro_param_saves_.clear();
+}
+
+void Interpreter::boot(const std::string& script) {
+    load_external_script(script);
+    // Default macro file; missing is normal, ignore silently.
+    if (hooks_.file_loader) (void)hooks_.file_loader("macro.iet");
+    const Script* s = get_script(script);
+    if (!s) throw ScriptError("script-not-found", "boot script missing: " + script);
+    std::optional<size_t> line;
+    for (const char* lbl : {"main", "start", "_start"}) {
+        if (s->labels.count(lbl)) {
+            line = s->labels.at(lbl);
+            break;
+        }
+    }
+    current_script_name_ = script;
+    current_line_ = line.value_or(0);
+    call_stack_.clear();
+    arrived_by_jump_ = false;
+    stable_script_ = script;
+    stable_line_ = line.value_or(0);
+    // 重新引导 = 上一局的挂起停驻作废（它指向的影片/转场已经不在了）。
+    pending_immediate_park_.reset();
+    macro_param_saves_.clear();
+}
+
+bool Interpreter::local_var_declared(const std::string& name) const {
+    // A macro frame is the only authority while one is active: parameters it
+    // supplied plus variables it declared with writelocal=1. Falling back to
+    // the flat local map here used to leak a returned frame's `file`
+    // (…/system/config.iet) into the next selectbtn, whose option rows then
+    // stored the wrong jump file.
+    if (!macro_param_saves_.empty()) {
+        const auto& top = macro_param_saves_.back();
+        return top.provided.count(name) > 0 || top.written.count(name) > 0;
+    }
+    return variables_.local.count(name) > 0;
+}
+
+void Interpreter::note_local_write(const std::string& name) {
+    if (!macro_param_saves_.empty()) macro_param_saves_.back().written.insert(name);
+}
+
+void Interpreter::restore_macro_params(size_t depth) {
+    if (macro_param_saves_.empty()) return;
+    if (macro_param_saves_.back().depth != depth) return;
+    for (const auto& [name, value] : macro_param_saves_.back().saved) {
+        if (value) {
+            variables_.set(name, *value);
+        } else {
+            variables_.remove(name);
+        }
+    }
+    macro_param_saves_.pop_back();
+}
+
+std::optional<oa::runtime::LuaHost::ScriptBlock>
+Interpreter::script_block(const std::string& file, size_t index) const {
+    // iMel's tag filters (macro.iet: tagFilters.waitstop / .return) take a
+    const Script* script = nullptr;
+    if (const auto it = scripts_.find(file); it != scripts_.end()) {
+        script = &it->second;
+    } else {
+        const bool has_bs = file.find('\\') != std::string::npos;
+        std::string alt = file;
+        for (char& c : alt) c = has_bs ? (c == '\\' ? '/' : c) : (c == '/' ? '\\' : c);
+        if (const auto it2 = scripts_.find(alt); it2 != scripts_.end()) {
+            script = &it2->second;
+        } else {
+            const size_t cut = alt.find_last_of("/\\");
+            const std::string base = cut == std::string::npos ? alt : alt.substr(cut + 1);
+            for (const auto& [name, s] : scripts_) {
+                const size_t b = name.find_last_of("/\\");
+                if ((b == std::string::npos ? name : name.substr(b + 1)) == base) {
+                    script = &s;
+                    break;
+                }
+            }
+        }
+    }
+    if (!script) {
+        return std::nullopt;
+    }
+    const auto& rows = script->instructions;
+    if (rows.empty()) return std::nullopt;
+    if (index >= rows.size()) {
+        index = rows.size() - 1;
+    }
+    oa::runtime::LuaHost::ScriptBlock out;
+    out.command = rows[index].tag;
+    out.params = rows[index].params;
+    out.line = rows[index].line;
+    return out;
+}
+
+const std::string* Interpreter::current_script() const {
+    return current_script_name_ ? &*current_script_name_ : nullptr;
+}
+
+void Interpreter::next_line() {
+    const bool from_queue = last_wait_from_queue_;
+    release_park(!from_queue);
+}
+
+void Interpreter::release_park(bool advance_line) {
+    wait_reason_info_.clear();
+    last_wait_event_.reset();
+    last_wait_from_queue_ = false;
+    if (advance_line) current_line_ += 1;
+}
+
+void Interpreter::enqueue_tag(std::string tag, std::map<std::string, std::string> params) {
+    Instruction ins;
+    ins.tag = std::move(tag);
+    ins.params = std::move(params);
+    ins.line = 0;
+    if (std::getenv("OA_SAVE_TRACE") && ins.tag == "save") {
+        std::fprintf(stderr, "[saveorigin] enqueue save at %s@%zu\n",
+                     current_script_name_ ? current_script_name_->c_str() : "-", current_line_);
+    }
+    if (in_handler_frame()) ins.floor_depth = logical_depth();
+    if (current_script_name_) ins.origin_script = *current_script_name_;
+    // 过滤器自己重投递的命令按原样执行并原位插回队首；业务侧排下的命令
+    // 保持原来的排队语义（只有带掩码的 trans 例外，见 flush_tag_queue）。
+    ins.skip_filter = lua_bridge_ && lua_bridge_->in_tag_filter();
+    if (ins.skip_filter) {
+        filter_emitted_.push_back(std::move(ins));
+        return;
+    }
+    tag_queue_.push_back(std::move(ins));
+}
+
+void Interpreter::splice_filter_emitted() {
+    if (filter_emitted_.empty()) return;
+    tag_queue_.insert(tag_queue_.begin(),
+                      std::make_move_iterator(filter_emitted_.begin()),
+                      std::make_move_iterator(filter_emitted_.end()));
+    filter_emitted_.clear();
+}
+
+ExecutionResult Interpreter::run_queued() {
+    queued_saw_call_ = false;
+    queued_saw_jump_ = false;
+    // Only the queue drain (flush_tag_queue) — never inline script stepping.
+    // Pauses are reported exactly like the run-entry drain, including the
+    // last_wait_from_queue_ bookkeeping that makes next_line a no-op for
+    // queue-sourced waits.
+    if (const auto wait_result = flush_tag_queue()) return *wait_result;
+    return ExecutionResult::Completed;
+}
+
+// ---------------------------------------------------------------------------
+// Tag execution (control tags mirroring tags/ + tags/)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// One tag's outcome. Wait/Emit events flow through the callback inside run.
+enum class TagOutcomeKind {
+    Continue,
+    Jump,       // line jump within current script
+    JumpExternal, // file+label jump
+    Call,       // push frame then jump
+    Return,
+    WaitEvent,  // emit event through callback (Wait semantics)
+    CustomEvent, // unknown tag -> Event::Custom
+};
+
+struct TagOutcome {
+    TagOutcomeKind kind = TagOutcomeKind::Continue;
+    Event event;
+    size_t line = 0;
+    std::string file;
+    std::string label;
+    size_t return_line = 0;
+    std::string return_script;
+};
+
+} // namespace
+
+/// Entry point for one instruction.
+static TagOutcome execute_tag(Interpreter& it, const Instruction& ins, bool apply_filter,
+                              bool from_script = false) {
+    // [&linetag] row: "command p0,p1,..." — tag.ini names the columns
+    // (tag/preprocessor/linetag.txt: "パラメータ名を省略する代わりに、
+    // tag.ini ファイルによってパラメータ順序を定義する"). Expand, then run the
+    // command through the normal dispatch (it is a macro of macro.iet).
+    if (ins.kind == Instruction::Kind::Tag && ins.tag == "tag" && ins.get("data")) {
+        // [tag data="print,data,こんにちは"] —— "把这一串原样当命令执行"。
+        //
+        // 框架的回顾页把每一条已读行的命令拆成字符串数组存盘，重印时逐条
+        // `e:tag{"tag", data = back_tag}` 发回来。以前 `tag` 只被当成配置类
+        // 指令忽略掉：回顾页的行框、字体、坐标全都建好了，**一个字符都没印**
+        // （玩家报的"backlog 没有字体"）。命令串是 `tag,key,val,…` 的键值对
+        // （backlog.iet 用前两个逗号段判断命令名/`__noreprint`，save.iet 用
+        // explode 成对还原），所以按**键值对**解析，不是 tag.ini 的位置列。
+        const std::string payload = *ins.get("data");
+        if (std::getenv("OA_TAGDBG"))
+            std::fprintf(stderr, "[tagreplay] '%s' at %s:%zu\n", payload.substr(0, 90).c_str(),
+                         it.current_script() ? it.current_script()->c_str() : "", it.current_line());
+        // 两种形态都要接：
+        //   `se_play,id,0,file,...`     —— 逗号键值对
+        //   `[font align="left" ...]`   —— 原样一条完整标签（msg.iet 的字体重放）
+        Instruction replayed;
+        replayed.kind = Instruction::Kind::Tag;
+        replayed.line = ins.line;
+        replayed.floor_depth = ins.floor_depth;
+        replayed.origin_script = ins.origin_script;
+        if (!payload.empty() && payload.front() == '[') {
+            const size_t close = payload.rfind(']');
+            const std::string inner =
+                payload.substr(1, close == std::string::npos ? std::string::npos : close - 1);
+            size_t sp = 0;
+            while (sp < inner.size() && !is_space(inner[sp])) ++sp;
+            replayed.tag = inner.substr(0, sp);
+            if (!replayed.tag.empty())
+                replayed.params = parse_params(trim(std::string_view(inner).substr(sp)), ins.line);
+        } else {
+            size_t sp = 0;
+            while (sp < payload.size() && !is_space(payload[sp]) && payload[sp] != ',') ++sp;
+            replayed.tag = payload.substr(0, sp);
+            size_t rest_at = sp;
+            if (rest_at < payload.size() && payload[rest_at] == ',') ++rest_at;
+            const std::string rest = trim(std::string_view(payload).substr(rest_at));
+            if (!rest.empty()) {
+                // 格式是**键值对**：`print,ja,テキスト` = `[print ja="テキスト"]`。
+                // 框架自己也是两两取（backlog.iet 里 `for m = 1, n, 2 do p[key]=val`），
+                // 不是 tag.ini 的位置列 —— 按位置读会把 `ja` 当第 0 列、正文整段丢掉。
+                //
+                // 逗号是**转义**过的：框架写文本时 `gsub("([^\\]),", "%1\\,")`
+                // （save.iet），所以切分要跳过 `\,`，切完再还原；值不做 trim，
+                // 正文可能就以空格开头/结尾（`[print data=" "]`）。
+                std::vector<std::string> fields;
+                std::string cur;
+                bool esc = false;
+                for (char c : rest) {
+                    if (esc) {
+                        cur += c;
+                        esc = false;
+                    } else if (c == '\\') {
+                        esc = true;
+                    } else if (c == ',') {
+                        fields.push_back(std::move(cur));
+                        cur.clear();
+                    } else {
+                        cur += c;
+                    }
+                }
+                if (esc) cur += '\\';
+                fields.push_back(std::move(cur));
+                // fields[0] 是第一个**键**（tag 名已经被前面吃掉了）。
+                for (size_t i = 0; i + 1 < fields.size(); i += 2) {
+                    std::string key = trim(std::string_view(fields[i]));
+                    std::string& value = fields[i + 1];
+                    if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+                        value = value.substr(1, value.size() - 2);
+                    if (!key.empty()) replayed.params.emplace(std::move(key), std::move(value));
+                }
+            }
+        }
+        // 只展开一层：payload 本身又是 tag 的话不再递归（防止自引用）。
+        if (replayed.tag.empty() || replayed.tag == "tag") return TagOutcome{};
+        return execute_tag(it, replayed, apply_filter, from_script);
+    }
+
+    if (ins.kind == Instruction::Kind::LineTag) {
+        const std::string text = ins.get_or("text", "");
+        size_t sp = 0;
+        while (sp < text.size() && !is_space(text[sp])) ++sp;
+        Instruction expanded;
+        expanded.kind = Instruction::Kind::Tag;
+        expanded.tag = text.substr(0, sp);
+        expanded.line = ins.line;
+        const std::string rest = trim(std::string_view(text).substr(sp));
+        if (!expanded.tag.empty() && !rest.empty()) {
+            const auto& names = it.line_tag_params(expanded.tag);
+            size_t index = 0;
+            size_t pos = 0;
+            while (pos <= rest.size()) {
+                const size_t comma = rest.find(',', pos);
+                std::string arg = trim(std::string_view(rest).substr(
+                    pos, comma == std::string::npos ? std::string::npos : comma - pos));
+                if (!arg.empty()) {
+                    if (arg.size() >= 2 && arg.front() == '"' && arg.back() == '"')
+                        arg = arg.substr(1, arg.size() - 2);
+                    // Unnamed columns keep the parser's 0-based positional
+                    // key convention (parse_params).
+                    const std::string key =
+                        index < names.size() ? names[index] : std::to_string(index);
+                    expanded.params.emplace(key, arg);
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+                ++index;
+            }
+        }
+        if (expanded.tag.empty()) return TagOutcome{};
+        return execute_tag(it, expanded, apply_filter, from_script);
+    }
+
+    const std::string& tag = ins.tag;
+    VariableStore& vars = it.variables();
+    const ExpressionEvaluator eval(vars);
+    TagOutcome out;
+    const Script* cur_script = it.get_script(*it.current_script());
+    const size_t here = it.current_line();
+
+    auto resolve_or_empty = [&](std::string_view key) -> std::string {
+        const std::string* v = ins.get(key);
+        return v ? *v : "";
+    };
+
+    // -- inline Lua tag filter (e:setTagFilter): consult tags.<tag> --------
+    if (apply_filter && tag != "return") {
+        const bool is_engine_native = it.engine_tags().count(tag) > 0;
+        // A [macroadd]-registered tag has a native handler too (the macro call
+        const bool is_macro = it.macros().count(tag) > 0;
+        const bool has_builtin = is_builtin_tag(tag) || is_engine_native || is_macro;
+        if (!is_engine_native) {
+            // Tag filters receive EVALUATED parameter strings — the framework's
+            std::map<std::string, std::string> filter_params;
+            for (const auto& [k, v] : ins.params) {
+                if (!v.empty() && v.front() == '$') {
+                    try {
+                        filter_params[k] = eval.resolve_param_str(v);
+                        continue;
+                    } catch (const std::exception&) {
+                        // Broken expression: keep the literal text so the
+                        // script's own handler decides what to do with it.
+                    }
+                }
+                filter_params[k] = v;
+            }
+            oa::runtime::FilterDecision d = oa::runtime::FilterDecision::Missing;
+            struct TagHandlerScope {
+                Interpreter& it;
+                explicit TagHandlerScope(Interpreter& i) : it(i) { it.enter_lua_tag_handler(); }
+                ~TagHandlerScope() { it.leave_lua_tag_handler(); }
+            } tag_handler_scope(it);
+            try {
+                d = it.lua_bridge().run_tag_filter(tag, filter_params);
+            } catch (const oa::runtime::LuaError& e) {
+                // research/130: a broken tags.<tag> handler no longer kills the
+                // app; the filter verdict degrades to "not handled by the
+                // script", so the engine's own native branch (if any) runs —
+                // the original runtime's tag dispatch logs and continues.
+                it.lua_bridge().report_dispatch_error("tag filter", tag, e.what());
+                d = oa::runtime::FilterDecision::Missing;
+            }
+            // 过滤器用 e:tag/e:enqueueTag 重投递的真命令原位顶替这一条。
+            it.splice_filter_emitted();
+            if (d == oa::runtime::FilterDecision::Consume ||
+                (!has_builtin && d != oa::runtime::FilterDecision::Missing)) {
+                return out; // consumed by Lua
+            }
+        }
+    }
+
+    // `forcedcalllua` is the framework's "run it even mid-transition" flavour
+    // of calllua (iMel lycaution ends its notice with a tween handler of that
+    // name to pop the message layer back). Unknown names were dropped as
+    // CustomEvents, so the notice layer stayed active and every later story
+    // line printed into the bottom notice strip instead of the window.
+    if (tag == "calllua" || tag == "forcedcalllua") {
+        const std::string raw = resolve_or_empty("function");
+        if (raw.empty()) {
+            throw ScriptError("runtime", tag + " missing function parameter", ins.line);
+        }
+        const std::string function = eval.resolve_param_str(raw);
+        if (function.empty()) return out; // optional callback -> silent
+        std::map<std::string, std::string> extra;
+        for (const auto& [k, v] : ins.params) {
+            if (k != "function") extra[k] = eval.resolve_param(v).to_string();
+        }
+        const auto& hook = it.hooks().call_lua_function;
+        if (!hook) {
+            throw ScriptError("lua", tag + ": lua engine not wired", ins.line);
+        }
+        // Non-empty name that resolves to nothing is a silent no-op in the
+        // (optional callbacks are pervasive in game Lua).
+        (void)hook(function, extra, *it.current_script(), ins.line);
+        return out;
+    }
+    if (tag == "lua") {
+        if (const std::string* code = ins.get("script"); code && !code->empty()) {
+            if (!it.hooks().run_lua_block) {
+                throw ScriptError("lua", "lua: engine not wired", ins.line);
+            }
+            it.hooks().run_lua_block(*code, *it.current_script(), ins.line);
+        }
+        return out;
+    }
+    if (tag == "macroadd" || tag == "macrodel") {
+        // Macro registry: every label in the file becomes a callable tag
+        // (iMel framework: macroadd button.iet -> [btn]/[btn_on]/...,
+        // macroadd msg.iet -> [chgmsg]/[print] helpers). Invocation happens in
+        // the unknown-tag fallback below.
+        const std::string file = eval.resolve_param_str(resolve_or_empty("file"));
+        if (file.empty()) return out;
+        if (tag == "macrodel") {
+            it.remove_macros_of_file(file);
+            return out;
+        }
+        std::string load_error;
+        if (!it.try_load_script(file, &load_error)) {
+            std::fprintf(stderr, "[macroadd] cannot load %s: %s\n", file.c_str(),
+                         load_error.c_str());
+            return out;
+        }
+        if (const Script* ms = it.get_script(file)) {
+            for (const auto& [label, line] : ms->labels) {
+                (void)line;
+                it.add_macro(label, file);
+            }
+        }
+        return out;
+    }
+
+    // -- engine tags (runtime-registered overrides; e.g. [reset]) ----------
+    {
+        const auto& engine_tags = it.engine_tags();
+        if (const auto et = engine_tags.find(tag); et != engine_tags.end()) {
+            auto ev = et->second(it, ins);
+            if (ev) {
+                out.kind = TagOutcomeKind::WaitEvent;
+                out.event = *ev;
+            }
+            return out;
+        }
+    }
+
+    if (tag == "jump" || tag == "goto") {
+        // ASB 编译形态的 [goto index=N] / [jump index=N](mkmh 等新作):
+        // 无条件跳到本脚本第 N 条指令(decode 后 N == 指令序号)。
+        if (const std::string* ip = ins.get("index")) {
+            char* end = nullptr;
+            const long long n = std::strtoll(ip->c_str(), &end, 10);
+            if (end == ip->c_str() || *end != '\0' || n < 0 ||
+                size_t(n) >= cur_script->instructions.size()) {
+                throw ScriptError("runtime", tag + ": bad index target: " + *ip, ins.line);
+            }
+            out.kind = TagOutcomeKind::Jump;
+            out.line = size_t(n);
+            return out;
+        }
+        // label may be a $ expression ("$'registration_functionkeys_' + mode"):
+        // the framework builds label names dynamically.
+        const std::string raw_label = resolve_or_empty("label");
+        const std::string label = eval.resolve_param_str(raw_label);
+        if (const std::string* cond = ins.get("cond")) {
+            // `cond` is authored BOTH ways in the wild: some scripts write the
+            const std::string expr = (!cond->empty() && cond->front() == '$')
+                                         ? *cond
+                                         : "$" + *cond;
+            const Value v = eval.resolve_param(expr);
+            if (!v.to_bool()) return out;
+        }
+        if (const std::string* file = ins.get("file")) {
+            out.kind = TagOutcomeKind::JumpExternal;
+            out.file = eval.resolve_param_str(*file);
+            out.label = label;
+            return out;
+        }
+        const auto line = cur_script->get_label_line(label);
+        if (!line) {
+            // 无 file 的跳转：发起脚本（排队 tag 是 origin，内联是当前脚本）
+            // 没有这个 label 时，按确定性的命名空间规则继续
+            // （resolve_label_from：发起脚本 → 调用栈由内向外 → 框架脚本排序）。
+            const std::string context =
+                ins.origin_script.empty() ? *it.current_script() : ins.origin_script;
+            std::string fallback_file;
+            size_t fallback_line = 0;
+            if (ins.origin_script.empty() &&
+                it.resolve_label_from(context, label, &fallback_file, &fallback_line) &&
+                fallback_file != *it.current_script()) {
+                out.kind = TagOutcomeKind::JumpExternal;
+                out.file = std::move(fallback_file);
+                out.label = label;
+                return out;
+            }
+            throw ScriptError("label", "jump: label not found: " + label, ins.line);
+        }
+        out.kind = TagOutcomeKind::Jump;
+        out.line = *line;
+        return out;
+    }
+    if (tag == "call") {
+        out.kind = TagOutcomeKind::Call;
+        out.file = eval.resolve_param_str(resolve_or_empty("file"));
+        out.label = eval.resolve_param_str(resolve_or_empty("label"));
+        // 无 file 的 call：当前脚本没有这个 label 时走同一套命名空间规则。
+        // config_s.iet 的 goto_config_v → `[call label="mw_reprop"]` 就是这种
+        // （mw_reprop 在 config.iet；iMel 的 system/ 页面共享标签命名空间）。
+        if (out.file.empty() && !out.label.empty()) {
+            const std::string context =
+                ins.origin_script.empty() ? *it.current_script() : ins.origin_script;
+            std::string fallback_file;
+            size_t fallback_line = 0;
+            if (ins.origin_script.empty() &&
+                it.resolve_label_from(context, out.label, &fallback_file, &fallback_line) &&
+                fallback_file != *it.current_script()) {
+                out.file = std::move(fallback_file);
+            }
+        }
+        out.return_line = it.current_line() + 1;
+        out.return_script = *it.current_script();
+        return out;
+    }
+    if (tag == "return") {
+        out.kind = TagOutcomeKind::Return;
+        return out;
+    }
+    if (tag == "stop") {
+        // 脚本里的 [stop] 只接受脚本决定（decide 边沿），物理点击不放行——
+        // 否则背景点击会把标题/选项菜单穿过去。
+        // Lua 排队的 [stop] 是框架自己排的"等人"步骤（关 backlog 时
+        // system/ui.asb 的 call_ui_stop），点击放行，否则回不到剧情。
+        Wait w;
+        w.accept_decide = true;
+        w.accept_click = !ins.origin_script.empty();
+        w.ends_exskip = resolve_or_empty("0") == "exskip";
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = Event::park_on(std::move(w));
+        return out;
+    }
+    if (tag == "wt") {
+        Wait w;
+        // A BARE [wt] is the plain click wait: physical clicks only, no decide.
+        const std::string wt_time = resolve_or_empty("time");
+        const std::string wt_input = resolve_or_empty("input");
+        if (wt_time.empty() && wt_input.empty()) {
+            w.accept_click = true;
+        } else {
+            w.timer_ms = eval.resolve_param(wt_time).as_int().value_or(0);
+            const int64_t input = eval.resolve_param(wt_input).as_int().value_or(1);
+            if (input == 1) w.accept_click = w.accept_decide = true;
+        }
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = Event::park_on(std::move(w));
+        out.event.tag = tag;
+        return out;
+    }
+    if (tag == "click") {
+        // [click]: クリック待ち — ADV 的一页结束。等待点击（脚本决定/跳过/自动
+        // 也能放行），页面逐字未完成时由输入侧先补完整页。
+        Wait w;
+        w.accept_click = w.accept_decide = w.accept_auto = true;
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = Event::park_on(std::move(w));
+        return out;
+    }
+    if (tag == "wt0") {
+        Wait w;
+        w.accept_click = w.accept_decide = w.accept_auto = true;
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = Event::park_on(std::move(w));
+        return out;
+    }
+    if (tag == "wait") {
+        Wait w;
+        const uint64_t time =
+            uint64_t(eval.resolve_param(resolve_or_empty("time")).as_int().value_or(0));
+        const std::string video = resolve_or_empty("video");
+        const std::string scenario = resolve_or_empty("scenario");
+        const std::string se = resolve_or_empty("se");
+        const std::string name = resolve_or_empty("name");
+        int64_t input = eval.resolve_param(resolve_or_empty("input")).as_int().value_or(0);
+        if (ins.has("canskip")) {
+            input = eval.resolve_param(resolve_or_empty("canskip")).as_int().value_or(1);
+        }
+        if (!video.empty()) {
+            // 等视频层：推进输入恒可尝试打断（能否打断看视频自己的 skippable）。
+            w.stage = Wait::Stage::VideoLayer;
+            w.target = video;
+            w.accept_click = w.accept_decide = true;
+        } else if (const int m = static_cast<int>(
+                       eval.resolve_param(scenario).as_int().value_or(0));
+                   m == 1 || m == 2) {
+            // scenario=1 等逐字；=2 是清字瞬显，立即继续。
+            w.on_reveal_done = m == 1;
+            w.reveal_clear = m == 2;
+        } else if (!se.empty()) {
+            w.stage = Wait::Stage::Se;
+            w.target = se;
+            if (ins.has("time")) w.se_time_ms = time; // counts from the SE play start
+            if (input == 1) w.accept_click = w.accept_decide = true;
+        } else if (!name.empty()) {
+            w.target = name;
+            if (time > 0) w.timer_ms = int64_t(time);
+            if (input == 1) w.accept_click = w.accept_decide = true;
+        } else {
+            w.timer_ms = int64_t(time);
+            if (input == 1) w.accept_click = w.accept_decide = true;
+        }
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = Event::park_on(std::move(w));
+        return out;
+    }
+    if (tag == "trigger") {
+        out.kind = TagOutcomeKind::CustomEvent;
+        out.event = Event::custom("trigger", ins.params);
+        return out;
+    }
+    if (tag == "exkey") {
+        Wait w;
+        w.accept_click = w.accept_decide = true;
+        auto add_key = [&w](const std::string& btn) {
+            int code = 0;
+            try {
+                code = std::stoi(btn);
+            } catch (...) {
+                return;
+            }
+            w.keys.push_back(code);
+        };
+        if (const std::string* b = ins.get("btn")) add_key(*b);
+        for (int i = 0; i < 10; ++i) {
+            if (const std::string* b = ins.get(std::to_string(i))) add_key(*b);
+        }
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = Event::park_on(std::move(w));
+        return out;
+    }
+    if (tag == "@") {
+        Wait w;
+        w.accept_click = w.accept_decide = w.accept_auto = true;
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = Event::park_on(std::move(w));
+        out.event.tag = tag;
+        return out;
+    }
+    if (tag == "var") {
+        it.apply_var(ins.params);
+        return out;
+    }
+    if (tag == "if" || tag == "elseif") {
+        const std::string est = resolve_or_empty("estimate");
+        // Malformed expressions are data bugs the original runtime logs and
+        bool cond = false;
+        if (est.empty()) {
+            std::fprintf(stderr, "[expr] %s without estimate -> false\n", tag.c_str());
+        } else {
+            try {
+                cond = eval.resolve_param(est).to_bool();
+            } catch (const ExpressionError& e) {
+                std::fprintf(stderr, "[expr] %s estimate -> false: %s\n", tag.c_str(),
+                             e.what());
+            }
+        }
+        if (cond) return out; // Continue into body
+        // ASB 编译形态(mkmh 等新作):if/elseif 带 index=N —— 条件为假时
+        // 直接跳到本脚本第 N 条指令(decode 后 N == 指令序号),无需结构扫描。
+        if (const std::string* ip = ins.get("index")) {
+            char* end = nullptr;
+            const long long n = std::strtoll(ip->c_str(), &end, 10);
+            if (end == ip->c_str() || *end != '\0' || n < 0 ||
+                size_t(n) >= cur_script->instructions.size()) {
+                throw ScriptError("runtime", tag + ": bad index target: " + *ip, ins.line);
+            }
+            out.kind = TagOutcomeKind::Jump;
+            out.line = size_t(n);
+            return out;
+        }
+        const auto target = find_else_elseif_or_endif(*cur_script, here);
+        if (!target) throw ScriptError("runtime", tag + ": missing else/elseif//if", ins.line);
+        out.kind = TagOutcomeKind::Jump;
+        out.line = cur_script->instructions[*target].tag == "else" ? *target + 1 : *target;
+        return out;
+    }
+    if (tag == "else") {
+        const auto endif = find_matching_endif(*cur_script, here);
+        if (!endif) throw ScriptError("runtime", "else: missing /if", ins.line);
+        out.kind = TagOutcomeKind::Jump;
+        out.line = *endif;
+        return out;
+    }
+    if (tag == "/if") {
+        return out;
+    }
+    if (tag == "loop") {
+        const std::string est = resolve_or_empty("estimate");
+        bool cond = false;
+        try {
+            cond = eval.resolve_param(est.empty() ? "1" : est).to_bool();
+        } catch (const ExpressionError& e) {
+            std::fprintf(stderr, "[expr] loop estimate -> false: %s\n", e.what());
+        }
+        if (cond) return out;
+        if (const std::string* ip = ins.get("index")) {
+            char* end = nullptr;
+            const long long n = std::strtoll(ip->c_str(), &end, 10);
+            if (end == ip->c_str() || *end != '\0' || n < 0 ||
+                size_t(n) >= cur_script->instructions.size()) {
+                throw ScriptError("runtime", tag + ": bad index target: " + *ip, ins.line);
+            }
+            out.kind = TagOutcomeKind::Jump;
+            out.line = size_t(n);
+            return out;
+        }
+        const auto end = find_endloop(*cur_script, here);
+        if (!end) throw ScriptError("runtime", "loop: missing /loop", ins.line);
+        out.kind = TagOutcomeKind::Jump;
+        out.line = *end + 1;
+        return out;
+    }
+    if (tag == "/loop") {
+        const auto start = find_loop_start(*cur_script, here);
+        if (!start) throw ScriptError("runtime", "/loop: missing loop", ins.line);
+        out.kind = TagOutcomeKind::Jump;
+        out.line = *start;
+        return out;
+    }
+    if (tag == "reset") {
+        // Builtin [reset] (engine may override via register_engine_tag).
+        vars.reset_local_temp();
+        Event e;
+        e.kind = Event::Kind::Reset;
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = std::move(e);
+        return out;
+    }
+    if (tag == "exit") {
+        Event e;
+        e.kind = Event::Kind::Exit;
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = std::move(e);
+        return out;
+    }
+    if (tag == "gotitle") {
+        Event e;
+        e.kind = Event::Kind::GoTitle;
+        out.kind = TagOutcomeKind::WaitEvent;
+        out.event = std::move(e);
+        return out;
+    }
+    // ---- M5b: native tag events (string-preserving passthrough) ----
+    {
+        // Scene/UI tags are expression-capable in EVERY parameter, not just
+        auto resolve_params = [&](const std::map<std::string, std::string>& raw) {
+            std::map<std::string, std::string> resolved;
+            for (const auto& [k, v] : raw) {
+                if (!v.empty() && v.front() == '$') {
+                    try {
+                        resolved[k] = eval.resolve_param_str(v);
+                        continue;
+                    } catch (const std::exception&) {
+                        // keep the literal text
+                    }
+                }
+                resolved[k] = v;
+            }
+            return resolved;
+        };
+        auto set_event = [&](Event::Kind k) {
+            out.kind = TagOutcomeKind::WaitEvent;
+            out.event.kind = k;
+            out.event.tag = tag;
+            out.event.params = resolve_params(ins.params);
+            const auto idit = out.event.params.find("id");
+            out.event.id = idit == out.event.params.end() ? std::string() : idit->second;
+        };
+        auto set_line = [&](Event::Kind k, const std::string& content) {
+            out.kind = TagOutcomeKind::WaitEvent;
+            out.event.kind = k;
+            out.event.tag = tag;
+            out.event.params = resolve_params(ins.params);
+            out.event.content = content;
+        };
+        if (tag == "lyc" || tag == "lyc2") {
+            set_event(Event::Kind::LayerCreate);
+            return out;
+        }
+        if (tag == "lydel") {
+            set_event(Event::Kind::LayerDelete);
+            return out;
+        }
+        if (tag == "lyprop") {
+            set_event(Event::Kind::LayerSetProps);
+            return out;
+        }
+        if (tag == "lyevent" || tag == "lytween" || tag == "lytweendel" ||
+            tag == "tweenset" || tag == "/tweenset" || tag == "anime" ||
+            tag == "video") {
+            set_event(Event::Kind::LayerEventCmd);
+            return out;
+        }
+        // [trans] / [flip] are typed events: the runtime pauses the script on
+        // non-zero [trans] (Stop{trans} wait) and the host renders the fade;
+        // [flip] clears any in-flight transition.
+        if (tag == "trans") {
+            set_event(Event::Kind::Trans);
+            return out;
+        }
+        if (tag == "flip") {
+            set_event(Event::Kind::Flip);
+            return out;
+        }
+        if (tag == "print") {
+            it.note_text_position(); // 既读判定（框架在 print 过滤器里抄走）
+            const std::string raw = resolve_or_empty("data");
+            std::string text = raw;
+            if (!raw.empty() && raw.front() == '$') {
+                try {
+                    text = eval.resolve_param_str(raw);
+                } catch (const std::exception&) {
+                    text = raw;
+                }
+            }
+            set_line(Event::Kind::ScenarioLine, text);
+            return out;
+        }
+        if (tag == "rt") {
+            set_line(Event::Kind::LineBreak, "");
+            return out;
+        }
+        if (tag == "rp") {
+            set_line(Event::Kind::PageBreak, "");
+            return out;
+        }
+        if (tag == "chgmsg") {
+            set_event(Event::Kind::MessageLayerSwitch);
+            return out;
+        }
+        if (tag == "/chgmsg" || tag == "chgmsg_close") {
+            set_event(Event::Kind::MessageLayerPop);
+            return out;
+        }
+        // [execcsv exec="font" csv=".../<font sheet>"] — the framework's way
+        if (tag == "execcsv") {
+            const std::string exec = resolve_or_empty("exec");
+            const std::string csv_raw = resolve_or_empty("csv");
+            const std::string csv =
+                csv_raw.empty() ? std::string() : eval.resolve_param_str(csv_raw);
+            if (exec != "font" || csv.empty()) return out;
+            std::map<std::string, std::string> sheet;
+            if (it.hooks().resource_read) {
+                std::optional<std::vector<uint8_t>> bytes =
+                    it.hooks().resource_read(it.resolve_magic_path(csv));
+                if (!bytes && csv[0] != ':' && csv.rfind("_data/", 0) != 0)
+                    bytes = it.hooks().resource_read("_data/" + csv);
+                if (bytes) {
+                    const std::string text(reinterpret_cast<const char*>(bytes->data()),
+                                           bytes->size());
+                    size_t pos = 0;
+                    while (pos <= text.size()) {
+                        size_t nl = text.find_first_of("\r\n", pos);
+                        if (nl == std::string::npos) nl = text.size();
+                        std::string line = text.substr(pos, nl - pos);
+                        pos = nl + 1;
+                        if (const size_t cm = line.find("//"); cm != std::string::npos)
+                            line.resize(cm);
+                        const size_t eq = line.find('=');
+                        if (eq == std::string::npos) continue;
+                        auto trim = [](std::string v) {
+                            while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
+                                v.erase(0, 1);
+                            while (!v.empty() && (v.back() == ' ' || v.back() == '\t'))
+                                v.pop_back();
+                            return v;
+                        };
+                        std::string key = trim(line.substr(0, eq));
+                        std::string val = trim(line.substr(eq + 1));
+                        if (!key.empty() && !val.empty()) sheet[key] = val;
+                    }
+                }
+            }
+            // Tag-level parameters (height/align overrides written as $expr)
+            // win over the sheet, exactly like the framework's own merge.
+            for (const auto& [k, v] : ins.params) {
+                if (k == "exec" || k == "csv") continue;
+                sheet[k] = eval.resolve_param(v).to_string();
+            }
+            if (sheet.empty()) return out;
+            if (!sheet.count("stack")) sheet["stack"] = "0";
+            set_event(Event::Kind::TextConfig);
+            out.event.tag = "font";
+            out.event.params = std::move(sheet);
+            return out;
+        }
+        if (tag == "font" || tag == "font_close" || tag == "/font" ||
+            tag == "fontdefault" || tag == "fontinit" || tag == "ruby" ||
+            tag == "/ruby" || tag == "link" || tag == "/link" || tag == "glyph" ||
+            tag == "scetween" || tag == "scein" || tag == "sceout" ||
+            tag == "indent" || tag == "prohibit" || tag == "wordparts" ||
+            tag == "rt2" || tag == "tximg" || tag == "txkey" || tag == "txnc"||
+            tag == "backlog" || tag == "writebacklog") {
+            // Resolve params through expression evaluator where  does:
+            // FontHandler/FontDefaultHandler — resolve_param on all params
+            // ScetweenHandler — resolve_param on all params
+            // RubyHandler — resolve_param_str on "text" (preserves trailing zeros)
+            if (tag == "font" || tag == "fontdefault" || tag == "scetween") {
+                std::map<std::string, std::string> resolved;
+                for (const auto& [k, v] : ins.params) {
+                    resolved[k] = eval.resolve_param(v).to_string();
+                }
+                set_event(Event::Kind::TextConfig);
+                out.event.params = std::move(resolved);
+            } else if (tag == "ruby") {
+                set_event(Event::Kind::TextConfig);
+                auto text_it = out.event.params.find("text");
+                if (text_it != out.event.params.end()) {
+                    text_it->second = eval.resolve_param_str(text_it->second);
+                }
+            } else {
+                set_event(Event::Kind::TextConfig);
+            }
+            return out;
+        }
+        // Remaining runtime-confirmed native tags: config/audio/UI markers.
+        static const char* kConfigTags[] = {
+            "skip", "automode", "autosave", "alreadyread", "avoid",
+            "hide", "rclick", "keyconfig", "mouse", "caption",
+            "exec", "delonpush", "setonpush", "setonclick",
+            "setondrag", "setondragin", "setondragout", "setonrollover",
+            "setonrollout", "delonclick", "delondrag", "delondragin",
+            "delondragout", "delonrollover", "delonrollout",
+            "setonautomodein", "setonautomodeout", "setonbacklogin",
+            "setonbacklogout", "setoncommandskipin", "setoncommandskipout",
+            "setoncontrolskipin", "setoncontrolskipout", "setondirchg",
+            "setonhidein", "setonhideout", "setonwindowbutton",
+            "delonautomodein", "delonautomodeout", "delonbacklogin",
+            "delonbacklogout", "deloncommandskipin", "deloncommandskipout",
+            "deloncontrolskipin", "deloncontrolskipout", "delondirchg",
+            "delonhidein", "delonhideout", "delonwindowbutton",
+            "splay", "sstop", "sfade", "span", "sxfade", "seplay", "sestop",
+            "sefade", "sepan", "voice", "/voice", "setonsoundfinish",
+            "delonsoundfinish", "sefadein", "sefadeout", "sfadein",
+            "sfadeout", "allsoundstop", "loading", "saving", "loadmask",
+            "repeatedly", "autoskip_disable", "sysshow", "syshide",
+            "se_saveok", "se_loadok", "se_exitok", "se_ok",
+            "lyshader", "takess", "savess", "linkdisable", "linkenable",
+            "exkey",
+        };
+        for (const char* c : kConfigTags) {
+            if (tag == c) {
+                set_event(Event::Kind::ConfigEvent);
+                return out;
+            }
+        }
+    }
+
+    if (tag == "yesno") {
+        // [yesno file=...] is the framework's confirmation dialog, and the
+        // framework draws it itself: ui/dialog.lua exposes a global yesno(e,
+        // param) that builds 600.x from the CSV, sets t.yesno, and parks on
+        // [call asbmacro.asb dialog_open]. Artemis hands the tag to that Lua
+        // (tags.yesno stays commented out in the data), so the engine has to
+        // as well — swallowing the tag left t.yesno at 0, so quick save /
+        // quick load / suspend / emergency quietly did nothing and their
+        // closing [return] unwound the story's own call frame.
+        std::map<std::string, std::string> params;
+        for (const auto& [k, v] : ins.params) params[k] = eval.resolve_param(v).to_string();
+        const auto& lua = it.hooks().call_lua_function;
+        if (lua && lua("yesno", params, *it.current_script(), ins.line)) return out;
+        // No script-side dialog (a project that keeps the host widget): fall
+        // through to the generic handling below.
+    }
+
+    if (tag == "yesno" || tag == "dialog") {
+        // Host dialog widget: [dialog title= message= textfield= textfieldsize=
+        // varname=]. textfield receives the typed text, varname receives "1"
+        // (accepted) or "0" (cancelled); message-only dialogs are info boxes.
+        std::string title = eval.resolve_param_str(resolve_or_empty("title"));
+        std::string message = eval.resolve_param_str(resolve_or_empty("message"));
+        if (message.empty()) {
+            if (const std::string* txt = ins.get("text"); txt && !txt->empty())
+                message = eval.resolve_param_str(*txt);
+        }
+        if (message.empty() && title.empty()) {
+            if (const std::string* def = ins.get_default()) message = eval.resolve_param_str(*def);
+        }
+
+        const std::string tf_raw = resolve_or_empty("textfield");
+        const std::string textfield = tf_raw.empty() ? std::string() : eval.resolve_param_str(tf_raw);
+        const std::string vn_raw = resolve_or_empty("varname");
+        const std::string varname = vn_raw.empty() ? std::string() : eval.resolve_param_str(vn_raw);
+        size_t max_chars = 0;
+        const std::string size_raw = resolve_or_empty("textfieldsize");
+        if (!size_raw.empty()) {
+            try {
+                const long long n = std::stoll(eval.resolve_param_str(size_raw));
+                if (n > 0) max_chars = static_cast<size_t>(n);
+            } catch (...) {
+            }
+        }
+
+        if (!it.config().native_dialogs) {
+            // Headless/test hosts: never block on a native window.
+            if (!textfield.empty()) vars.set(textfield, Value::make_string(""));
+            if (!varname.empty()) vars.set(varname, Value::make_string("1"));
+            return out;
+        }
+
+        if (!textfield.empty()) {
+            std::string input;
+            if (const auto cur = vars.get(textfield); cur && cur->kind != ValueKind::Null) {
+                input = cur->kind == ValueKind::String ? cur->str_val : cur->to_display();
+            }
+            const std::string caption = title.empty() ? "Input" : title;
+            const int ret = nimbus::platform::show_input_box(input, caption, message,
+                                                             {"OK", "Cancel"});
+            if (ret == 0) {
+                if (max_chars > 0) {
+                    size_t i = 0, count = 0;
+                    while (i < input.size() && count < max_chars) {
+                        ++i;
+                        while (i < input.size() &&
+                               (static_cast<unsigned char>(input[i]) & 0xC0) == 0x80)
+                            ++i;
+                        ++count;
+                    }
+                    if (i < input.size()) input.resize(i);
+                }
+                vars.set(textfield, Value::make_string(input));
+                if (!varname.empty()) vars.set(varname, Value::make_string("1"));
+            } else {
+                vars.set(textfield, Value::make_string(""));
+                if (!varname.empty()) vars.set(varname, Value::make_string("0"));
+            }
+            return out;
+        }
+
+        if (!varname.empty()) {
+            const int ret = nimbus::platform::show_message_box(message, title,
+                                                               {"OK", "Cancel"});
+            vars.set(varname, Value::make_string(ret == 0 ? "1" : "0"));
+            return out;
+        }
+
+        nimbus::platform::show_message_box(message, title);
+        return out;
+    }
+
+    // Macro invocation: an unhandled tag registered by [macroadd file=...] is
+    // a [call file=F label=tag]. The tag's parameters become plain variables
+    // for the duration of the macro (the framework body reads $file / $id /
+    // e:var("top")), and the previous values are restored on [return].
+    if (const auto mi = it.macros().find(tag); mi != it.macros().end()) {
+        const Script* macro_script = it.get_script(mi->second);
+        const auto macro_line =
+            macro_script ? macro_script->get_label_line(tag) : std::nullopt;
+        if (macro_script && macro_line) {
+            Interpreter::MacroParamSave save;
+            save.depth = it.call_stack().size() + 1;
+            for (const auto& [k, v] : ins.params) {
+                if (k == "1") continue;
+                save.provided.insert(k);
+                std::string value = v;
+                try {
+                    value = eval.resolve_param_str(v);
+                } catch (const std::exception&) {
+                    // keep the literal text
+                }
+                save.saved.emplace(k, vars.get(k));
+                vars.set(k, Value::make_string(value));
+            }
+            it.push_macro_param_save(std::move(save));
+            out.kind = TagOutcomeKind::Call;
+            out.file = mi->second;
+            out.label = tag;
+            out.return_line = it.current_line() + (apply_filter ? 1 : 0);
+            out.return_script = *it.current_script();
+            return out;
+        }
+    }
+
+    // Engine storage tags. They are host-side, not "unknown": save/load are
+    // the **same operation** (store/restore a SavePoint), and qsave/qload are
+    // the framework calling the same tag on a fixed file.
+    if (tag == "save" || tag == "load" || tag == "syssave" || tag == "autosave" ||
+        tag == "takess" || tag == "savess" || tag == "file") {
+        out.kind = TagOutcomeKind::CustomEvent;
+        out.event = Event::custom(tag, ins.params);
+        // 文件名/参数是表达式（`$g.savedata.prefix + 'save_' + savenum`）。
+        for (auto& [k, v] : out.event.params) {
+            if (!v.empty() && v.front() == '$') {
+                try {
+                    v = eval.resolve_param_str(v);
+                } catch (const std::exception&) {
+                    // 保留原文：宿主会打印可判定的错误，不会静默写错文件。
+                }
+            }
+        }
+        // `[save]` must record the execution context **at issue time**:
+        //  * inline script tag: the script advances past it → line + 1;
+        //  * Lua e:tag issued while the script stream is executing an
+        //    instruction (calllua/lua block): after the handler returns the
+        //    stream advances past that instruction → line + 1;
+        //  * Lua e:tag at a parked line (click handler / host call): stays on
+        //    the parked instruction so a later resume re-establishes the wait.
+        if (tag == "save" && it.current_script()) {
+            if (std::getenv("OA_SAVE_TRACE")) {
+                std::fprintf(stderr, "[saveorigin] execute save at %s@%zu from_script=%d\n",
+                             it.current_script()->c_str(), it.current_line(), int(from_script));
+            }
+            auto origin = std::make_shared<SaveOrigin>();
+            origin->script = *it.current_script();
+            origin->line = it.current_line() + ((from_script || it.lua_immediate_in_script()) ? 1 : 0);
+            for (const auto& f : it.call_stack()) {
+                origin->call_stack.emplace_back(f.script, f.return_line);
+            }
+            out.event.save_origin = std::move(origin);
+        }
+        return out;
+    }
+
+    // Unknown tag -> Event::Custom (fallback).
+    //
+    // 顺手记一笔：宿主会把它写进日志并提示一次。以前这里静默返回一个没人
+    // 接的事件 —— `[tag data="print,..."]` 就是这么被吞掉的，回顾页的行框
+    // 全建好、一个字没印，从外表看像"字体没加载"。
+    it.note_unknown_tag(tag);
+    out.kind = TagOutcomeKind::CustomEvent;
+    out.event = Event::custom(tag, ins.params);
+    return out;
+}
+
+bool Interpreter::run_tag_now(const std::string& tag,
+                              std::map<std::string, std::string> params) {
+    // Artemis 的 `e:tag` 是当场执行，`e:enqueueTag` 才排队
+    // 所以判据用**黑名单**：只有语义上必须由主循环拥有的 tag 才拒绝立即执行 ——
+    //   改执行位置：jump / goto / call / return
+    //   建立停驻：  stop / wt / wt0 / click / wait / exkey / @
+    //   宿主裁决：  trigger
+    //   演出转场：  trans（宿主在事件里建立 Stop{trans}）
+    // 其余一切（层、文本、补间配置、字体、变量…）当场跑完。
+    //
+    // 旧实现是白名单：没列进去的一律排队。于是
+    //     chgmsg（在名单）立即 → scetween（不在）排队 → /chgmsg（在）立即
+    // 补间被排到了消息层关闭之后，玩家看到的是"每次调速，速度还是上一次的"。
+    // 白名单还会漏掉框架新增的任何 tag，与"立即执行"的契约正好相反。
+    static const std::set<std::string> kDeferred = {
+        "jump", "goto", "call", "return",
+        "stop", "wt", "wt0", "click", "wait", "exkey", "@", "trigger",
+        "trans",
+    };
+    if (kDeferred.count(tag)) return false;
+    if (immediate_tag_depth_ >= 8) return false; // re-entrancy guard
+    Instruction ins;
+    ins.tag = tag;
+    ins.params = std::move(params);
+    ins.line = current_line_;
+    if (current_script_name_) ins.origin_script = *current_script_name_;
+    ++immediate_tag_depth_;
+    TagOutcome outcome;
+    try {
+        outcome = execute_tag(*this, ins, false, /*from_script=*/false);
+    } catch (const std::exception& e) {
+        --immediate_tag_depth_;
+        std::fprintf(stderr, "[tag-now] %s failed: %s\n", tag.c_str(), e.what());
+        return true; // consumed (error logged), keep the Lua flow alive
+    }
+    --immediate_tag_depth_;
+    switch (outcome.kind) {
+        case TagOutcomeKind::Continue:
+            return true;
+        case TagOutcomeKind::WaitEvent:
+        case TagOutcomeKind::CustomEvent: {
+            const CallbackResult cr =
+                callback_ ? callback_(outcome.event) : CallbackResult::Continue;
+            if (cr == CallbackResult::Pause && run_depth_ > 0) {
+                // 宿主（GameRuntime）说"这里要停"：全屏 [video] 就是这种。
+                // 立即执行不等于跳过停驻 —— 原版 Command 在脚本流里同样会
+                // 把状态置成等待。
+                pending_immediate_park_ = outcome.event;
+            }
+            return true;
+        }
+        default:
+            // Redirecting outcomes (jump/call/return/wait) must be owned by
+            // the main loop; let the caller queue the tag.
+            return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run loop (interpreter main step loop)
+// ---------------------------------------------------------------------------
+
+bool Interpreter::dispatch_text_row_to_print_filter(const std::string& text) {
+    if (!lua_bridge_->has_tag_filters()) return false;
+    std::map<std::string, std::string> params{{"data", text}};
+    oa::runtime::FilterDecision d = oa::runtime::FilterDecision::Missing;
+    try {
+        d = lua_bridge().run_tag_filter("print", params);
+    } catch (const oa::runtime::LuaError& e) {
+        // A broken tags.print handler must not kill the row: log and fall back
+        // to the engine's own text path (research/130 policy).
+        lua_bridge().report_dispatch_error("tag filter", "print", e.what());
+        return false;
+    }
+    return d == oa::runtime::FilterDecision::Consume;
+}
+
+std::optional<ExecutionResult> Interpreter::take_immediate_park() {
+    if (!pending_immediate_park_) return std::nullopt;
+    Event ev = std::move(*pending_immediate_park_);
+    pending_immediate_park_.reset();
+    last_wait_from_queue_ = false;
+    note_wait_reason(ev);
+    last_wait_event_ = ev;
+    return ExecutionResult::Wait;
+}
+
+ExecutionResult Interpreter::run() {
+    // 立即执行的 tag 可能在更深的 Lua 调用里把停驻留下；深度用于区分
+    // "脚本流里的 e:tag"（要接住）和 "UI 回调里的 e:tag"（派发方自己处理）。
+    struct RunDepth {
+        int& d;
+        explicit RunDepth(int& v) : d(v) { ++d; }
+        ~RunDepth() { --d; }
+    } run_depth_guard(run_depth_);
+    // 单次 run() 的 tag 预算（= 每帧最多推进多少条指令）。
+    size_t budget = size_t(4096);
+    for (;;) {
+        if (budget-- == 0) return ExecutionResult::BudgetExhausted;
+        // 立即执行的 tag 要求停驻（全屏影片 / 转场）：先停，别继续跑下一行。
+        if (auto parked = take_immediate_park()) return *parked;
+        // Drain tags queued by Lua (e:tag/e:enqueueTag) before inline steps.
+        if (const auto wait_result = flush_tag_queue()) return *wait_result;
+
+        last_wait_from_queue_ = false;
+
+        const bool arrived_by_jump = std::exchange(arrived_by_jump_, false);
+
+        if (!current_script_name_) return ExecutionResult::Completed;
+        const auto sit = scripts_.find(*current_script_name_);
+        if (sit == scripts_.end()) return ExecutionResult::Completed;
+        const Script& script = sit->second;
+        if (current_line_ >= script.instructions.size()) return ExecutionResult::Completed;
+        const Instruction ins = script.instructions[current_line_];
+        if (on_step) on_step(*current_script_name_, current_line_, ins);
+
+        // Debug fast-forward boundary: the framework's backlog quick-jump
+        // records the instruction its page was printed on and replays from the
+        // chapter head. Ending the skip here — before that instruction runs —
+        // lets the runtime fire exskip_end (which repaints the page) and drain
+        // its tags in this same run, so the reader lands on a readable page
+        // instead of waiting for one more click.
+        if (hooks_.exskip_boundary &&
+            hooks_.exskip_boundary(*current_script_name_, current_line_)) {
+            continue;
+        }
+
+        // if-chain fallthrough: sequential arrival at [elseif]/[else] means a
+        // branch already ran; skip to the matching [/if].
+        if (!arrived_by_jump &&
+            (ins.tag == "elseif" || ins.tag == "else")) {
+            const auto endif = find_matching_endif(script, current_line_);
+            if (!endif) throw ScriptError("runtime", "unmatched elseif/else", ins.line);
+            current_line_ = *endif;
+            continue;
+        }
+
+        // Scenario story text.
+        if (ins.kind == Instruction::Kind::Text) {
+            const std::string text = ins.get_or("text", "");
+            // 既读判定必须在文本过滤器（框架的 print_text）之前落到
+            // s.status.alreadyread：框架在 print_text 里把它抄进 scr.adv.aread，
+            // 之后整页不再刷新（skip 按钮的 enable/文字已读色都看这个值）。
+            note_text_position();
+            // A scenario text row is `[print data="<row>"]` as far as the
+            if (dispatch_text_row_to_print_filter(text)) {
+                ++current_line_;
+                continue;
+            }
+            const Event event = Event::scenario_text(text);
+            const CallbackResult cr = callback_(event);
+            if (cr == CallbackResult::Continue) {
+                ++current_line_;
+                continue;
+            }
+            if (cr == CallbackResult::Pause) {
+                note_stable_park();
+                return ExecutionResult::Wait;
+            }
+            throw ScriptError("aborted", "callback aborted", ins.line);
+        }
+
+        // [lua] blocks: executed once at load; stepping skips (补跑 fallback).
+        if (ins.kind == Instruction::Kind::LuaBlock) {
+            const auto key = std::make_pair(*current_script_name_, current_line_);
+            if (!executed_lua_blocks_.count(key)) {
+                if (!hooks_.run_lua_block) {
+                    throw ScriptError("lua", "lua engine not wired; [lua] block pending",
+                                      ins.line);
+                }
+                const std::string* code = ins.get("code");
+                hooks_.run_lua_block(code ? *code : "", *current_script_name_, current_line_);
+                executed_lua_blocks_[key] = true;
+            }
+            ++current_line_;
+            continue;
+        }
+
+        const std::string script_before = *current_script_name_;
+        const size_t line_before = current_line_;
+        const size_t stack_before = call_stack_.size();
+        const TagOutcome outcome = execute_tag(*this, ins, true, /*from_script=*/true);
+
+        switch (outcome.kind) {
+            case TagOutcomeKind::Continue:
+                // 过滤器自己可能已经把控制流挪走（框架 `[returns]` 的
+                // `tagFilters["return"]` → `e:tag{"return"}` 会立即弹帧并
+                // 落到调用者的 `[jump …]` 行）。那一步就是"这条 tag 的
+                // 结果"，不能再 +1 —— 否则落点的第一条指令被跳过
+                // （backlog「戻る」→ menu 的 `[jump leave]` 被吞掉，收尾
+                // 直接掉进下一个流程）。
+                if (*current_script_name_ != script_before || current_line_ != line_before ||
+                    call_stack_.size() != stack_before)
+                    continue;
+                ++current_line_;
+                continue;
+            case TagOutcomeKind::Jump:
+                arrived_by_jump_ = true;
+                current_line_ = outcome.line;
+                continue;
+            case TagOutcomeKind::JumpExternal: {
+                // load target then resolve label (empty label = file start)
+                load_external_script(outcome.file);
+                const Script* t = get_script(outcome.file);
+                const auto line = t->get_label_line(outcome.label);
+                if (!line) {
+                    throw ScriptError("label", "jump: label not found: " + outcome.label,
+                                      ins.line);
+                }
+                current_script_name_ = outcome.file;
+                current_line_ = *line;
+                arrived_by_jump_ = true;
+                continue;
+            }
+            case TagOutcomeKind::Call: {
+                // 没有目标的 [call]（多半是脚本被截断：`[call` 后没闭合）不能
+                // 当成"跳回文件开头"——那会把同一段再跑一遍并压栈，一帧之内无限
+                // 递归（fuzz：126 行的坏剧本单次 tick 跑 39 秒）。深度上限是
+                // 递归调用的兜底（A→B→A 这类环同样会挂）。
+                if (outcome.label.empty() && outcome.file.empty()) {
+                    throw ScriptError("label", "call: missing label", ins.line);
+                }
+                if (call_stack_.size() >= 512) {
+                    throw ScriptError("call", "call: stack too deep (512)", ins.line);
+                }
+                CallFrame frame;
+                frame.script = outcome.return_script;
+                frame.return_line = outcome.return_line;
+                frame.id = next_frame_id_++;
+                frame.call_line = current_line_;
+                call_stack_.push_back(std::move(frame));
+                save_frame_queue();
+                if (hooks_.frame_pushed) hooks_.frame_pushed();
+                const std::string target_script = outcome.file.empty() ? *current_script_name_
+                                                                       : outcome.file;
+                if (!outcome.file.empty()) load_external_script(target_script);
+                const Script* t = get_script(target_script);
+                const auto line = t->get_label_line(outcome.label);
+                if (!line) {
+                    throw ScriptError("label", "call: label not found: " + outcome.label,
+                                      ins.line);
+                }
+                current_script_name_ = target_script;
+                current_line_ = *line;
+                arrived_by_jump_ = true;
+                continue;
+            }
+            case TagOutcomeKind::Return: {
+                if (!call_stack_.empty()) {
+                    const std::string origin_script =
+                        current_script_name_ ? *current_script_name_ : "";
+                    const CallFrame frame = call_stack_.back();
+                    call_stack_.pop_back();
+                    restore_frame_queue();
+                    restore_macro_params(call_stack_.size() + 1);
+                    current_script_name_ = frame.script;
+                    current_line_ = frame.return_line;
+                    (void)origin_script;
+                    // The host may have parked this frame's continuation (a UI
+                    // session took the story park over). Restoring it ends the
+                    // step here; the restored wait owns the next input.
+                    if (hooks_.frame_popped && hooks_.frame_popped())
+                        return ExecutionResult::ParkRestored;
+                    continue;
+                }
+                // [return] with an empty stack ENDS the script. 这几乎总是
+                // 流程失衡（宏的 [return] 比 [call] 多一条），而它表现为
+                // "游戏不动了"——光标停在这一行、没有停驻。留一条日志，
+                // 免得下次只能靠 OA_STACKDBG 猜（NekoMiko 进 config 卡死
+                // 就是这条路径：popfuncNN 的 [return] 落在空栈上）。
+                {
+                    static std::string last_pos;
+                    const std::string pos =
+                        (current_script_name_ ? *current_script_name_ : "-") + ":" +
+                        std::to_string(current_line_);
+                    if (pos != last_pos) {
+                        last_pos = pos;
+                        std::fprintf(stderr,
+                                     "[runtime] [return] with an empty call stack at %s "
+                                     "(script ends; the flow is unbalanced)\n",
+                                     pos.c_str());
+                    }
+                }
+                return ExecutionResult::Completed;
+            }
+            case TagOutcomeKind::WaitEvent:
+            case TagOutcomeKind::CustomEvent: {
+                const CallbackResult cr = callback_(outcome.event);
+                if (cr == CallbackResult::Continue) {
+                    ++current_line_;
+                    continue;
+                }
+                if (cr == CallbackResult::Pause) {
+                    note_wait_reason(outcome.event);
+                    // Same bookkeeping as the queue-drain path below: the host
+                    // wait machine reads last_wait_event_ to classify the
+                    // pause (Wait_ vs Trans vs media).
+                    last_wait_event_ = outcome.event;
+                    note_stable_park();
+                    return ExecutionResult::Wait;
+                }
+                throw ScriptError("aborted", "callback aborted", ins.line);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lua integration (single shared VM wiring)
+// ---------------------------------------------------------------------------
+
+// 按 Artemis 日期格式串渲染本地时间分量（ format_update_time）。
+// yyyy=四位年 / yy=两位年 / MM|dd|hh|mm|ss=补零 / M|d|h|m|s=不补零；其余原样。
+
+Interpreter::Interpreter() : Interpreter(Config{}) {}
+
+Interpreter::Interpreter(const Config& config) : config_(config) {
+    // engine seeds
+    seed_engine_variables_impl();
+    variables_.platform = config_.platform;
+    lua_bridge_.reset(new oa::runtime::LuaBridge(build_lua_host()));
+    // wire Lua hooks so [lua] blocks / calllua reach the shared VM
+    hooks_.run_lua_block = [this](const std::string& code, const std::string& script_name,
+                                  size_t line) {
+        (void)line;
+        try {
+            lua_bridge().run_code(code, script_name);
+        } catch (const oa::runtime::LuaError& e) {
+            // research/130: an error in a [lua] block abandons the block (the
+            // original runtime logs and continues); ScriptError would abort
+            // the app/tick.
+            lua_bridge().report_dispatch_error("lua block", script_name, e.what());
+        }
+    };
+    hooks_.call_lua_function = [this](const std::string& function,
+                                      const std::map<std::string, std::string>& params,
+                                      const std::string& script_name, size_t line) {
+        (void)line;
+        (void)script_name;
+        try {
+            return lua_bridge().call_function(function, params);
+        } catch (const oa::runtime::LuaError& e) {
+            // research/130: [calllua] row (the boot chain: system_initlua /
+            // system_loadinglua / system_dataloading / system_initialize /
+            // system_starting). The error abandons only this row; the .iet
+            // stream continues with the next instruction. Original runtime:
+            // CallGlobal logs "calllua <fn>: <err>" and continues.
+            lua_bridge().report_dispatch_error("calllua", function, e.what());
+            return false;
+        }
+    };
+}
+
+oa::runtime::LuaBridge& Interpreter::lua_bridge() { return *lua_bridge_; }
+
+uint64_t Interpreter::now_ms() const {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+const oa::runtime::Value* Interpreter::lookup_var_ptr(const std::string& name) const {
+    const auto* map = variables_.domain_of(name);
+    if (!map) return nullptr;
+    const auto it = map->find(name);
+    return it == map->end() ? nullptr : &it->second;
+}
+
+oa::runtime::LuaHost Interpreter::build_lua_host() {
+    oa::runtime::LuaHost host;
+    host.read_file = [this](const std::string& path) -> std::optional<std::vector<uint8_t>> {
+        const std::string resolved = resolve_magic_path(path);
+        if (hooks_.resource_read) return hooks_.resource_read(resolved);
+        if (!hooks_.file_loader) return std::nullopt;
+        return hooks_.file_loader(resolved);
+    };
+    host.is_file_exists = [this](const std::string& path) {
+        const std::string resolved = resolve_magic_path(path);
+        if (hooks_.resource_exists) return hooks_.resource_exists(resolved);
+        if (!hooks_.file_loader) return false;
+        return hooks_.file_loader(resolved).has_value();
+    };
+    host.run_tag_now = [this](const std::string& tag,
+                              std::map<std::string, std::string> params) {
+        return run_tag_now(tag, std::move(params));
+    };
+    host.get_var = [this](const std::string& name) { return lookup_var_ptr(name); };
+    host.set_var = [this](const std::string& name, oa::runtime::Value v) {
+        variables_.set(name, std::move(v));
+    };
+    host.enqueue_tag = [this](std::string tag, std::map<std::string, std::string> params) {
+        Instruction ins;
+        ins.tag = std::move(tag);
+        ins.params = std::move(params);
+        if (std::getenv("OA_LOADDBG")) {
+            const auto lb = ins.params.find("label");
+            std::fprintf(stderr, "[ld] enqueue %s (queue=%zu) at=%s@%zu label='%s'\n",
+                         ins.tag.c_str(), tag_queue_.size(),
+                         current_script_name_ ? current_script_name_->c_str() : "", current_line_,
+                         lb == ins.params.end() ? "" : lb->second.c_str());
+        }
+        ins.line = 0;
+        if (in_handler_frame()) ins.floor_depth = logical_depth();
+        if (current_script_name_) ins.origin_script = *current_script_name_;
+        // 过滤器自己重新投递的命令必须原样执行（见 Instruction::skip_filter），
+        // 并原位插回队首（splice_filter_emitted）。
+        ins.skip_filter = lua_bridge_ && lua_bridge_->in_tag_filter();
+        if (ins.skip_filter) {
+            filter_emitted_.push_back(std::move(ins));
+            return;
+        }
+        tag_queue_.push_back(std::move(ins));
+    };
+    // Lua-originated e:tag{"calllua",...} runs synchronously,
+    host.run_calllua_sync = [this](const std::string& function,
+                                   const std::map<std::string, std::string>& params) {
+        if (function.empty() || !hooks_.call_lua_function) return false;
+        const ExpressionEvaluator eval(variables_);
+        const std::string resolved_fn = eval.resolve_param_str(function);
+        if (resolved_fn.empty()) return true;  // optional callback -> silent
+        std::map<std::string, std::string> extra;
+        for (const auto& [k, v] : params) {
+            if (k != "function") extra[k] = eval.resolve_param(v).to_string();
+        }
+        const std::string script =
+            current_script() ? *current_script() : std::string();
+        // Missing VM function = optional callback -> silent (call_function
+        // returns false), identical to the asb calllua convention.
+        (void)hooks_.call_lua_function(resolved_fn, extra, script, 0);
+        return true;
+    };
+    host.apply_var_tag = [this](std::map<std::string, std::string> params) {
+        apply_var(params);
+        return true;
+    };
+    host.set_event_handler = [this](const std::string& ev, const std::string& fn) {
+        if (fn.empty()) {
+            event_handlers_.erase(ev);
+        } else {
+            event_handlers_[ev] = fn;
+        }
+    };
+    host.call_handler = [this](const std::string& fn) {
+        try {
+            return lua_bridge().call_plain(fn);
+        } catch (const oa::runtime::LuaError& e) {
+            // research/130: engine-invoked handler (onSave/onLoad/... by name).
+            lua_bridge().report_dispatch_error("handler", fn, e.what());
+            return false;
+        }
+    };
+    host.get_script_status = [] { return 0; };
+    host.set_script_status = [](int) {};
+    // 帧号是宿主的时钟；没有宿主（单元测试）时按解释器时钟投影。
+    {
+        const uint64_t fps = config_.fps > 0 ? uint64_t(config_.fps) : 60;
+        host.frame_number = [this, fps] { return now_ms() * fps / 1000; };
+    }
+    host.script_block = [this](const std::string& file, size_t index) {
+        return script_block(file, index);
+    };
+    host.script_stack = [this] {
+        std::vector<std::pair<std::string, size_t>> out;
+        out.reserve(call_stack_.size() + 1);
+        const auto anonymous = [](const CallFrame& f) { return f.synthetic || f.anon; };
+        for (size_t i = 0; i < call_stack_.size(); ++i) {
+            const CallFrame& frame = call_stack_[i];
+            const bool top = i + 1 == call_stack_.size();
+            // 事件处理帧 / 排队 [jump] 压出来的回程帧对外都是空文件名：框架的
+            // ReturnStack()/ReturnStackAll() 靠 `file == ""` 认出"该收掉这一层
+            // UI"，并发 [return] 把它关掉。
+            //
+            // index = **这一帧当前停在哪条指令**（官方 BOWS 的 frame.current）。
+            // 帧正在等一个 [call] 返回时，它停在那条 `[call]`（call_line），
+            // 不是返回点（return_line）。框架的 backlogjump_countup 用
+            // `stack[i].index` 记"这一页的剧本位置"，returns/ReturnStack 用
+            // `index - 1` 再取 `getScriptBlock` 看停在哪个 tag —— 两处都要
+            // call_line。报 return_line 会让回顾跳转的目标索引整体晚一页
+            // （快进到下一页才 >= 目标）。
+            const size_t at = frame.call_line != 0 ? frame.call_line : frame.return_line;
+            out.emplace_back(anonymous(frame) ? std::string() : frame.script,
+                             top && anonymous(frame) ? current_line_ : at);
+        }
+        // 栈顶是真实脚本位置时才追加一条；匿名帧已经代表"当前位置"，
+        // 再追加会把 "" 挤出栈顶（框架就认不出来了）。
+        if (current_script_name_ && !in_handler_frame() &&
+            (call_stack_.empty() || !anonymous(call_stack_.back())))
+            out.emplace_back(*current_script_name_, current_line_);
+        if (std::getenv("OA_STACKDBG")) {
+            std::fprintf(stderr, "[stack]");
+            for (const auto& [f, l] : out) std::fprintf(stderr, " %s@%zu", f.c_str(), l);
+            std::fprintf(stderr, "\n");
+        }
+        return out;
+    };
+    host.get_wait_reason = [this] { return wait_reason_info_; };
+    host.now_ms = [this] { return now_ms(); };
+    host.platform = [this] { return variables_.platform; };
+    host.set_magic_path = [this](const std::string& name, const std::string& path) {
+        if (path.empty()) {
+            magic_paths_.erase(name);
+        } else {
+            magic_paths_[name] = path;
+        }
+    };
+    // e:loadPngComments — FPM 立绘/头像等把放置坐标写在 PNG tEXt 注释里
+    // （image_fg.lua getfgfilepos: "pos,x,y"；mw face 的 fa 变体同源）。
+    // 宿主回调 = 解析资源字节里的 tEXt 段（
+    // parse_png_text_chunks 1018-1054；空注释 → nil）。artemis 此前未
+    // 接线（LuaHost 默认恒 nullopt）→ 立绘/头像部件坐标全部退化为 0。
+    host.load_png_comments =
+        [this](const std::string& path)
+        -> std::optional<std::map<std::string, std::string>> {
+        const std::string resolved = resolve_magic_path(path);
+        std::optional<std::vector<uint8_t>> bytes;
+        if (hooks_.resource_read) {
+            bytes = hooks_.resource_read(resolved);
+        } else if (hooks_.file_loader) {
+            bytes = hooks_.file_loader(resolved);
+        }
+        if (!bytes) return std::nullopt;
+        auto map = oa::media::png_text_chunks(*bytes);
+        if (map.empty()) return std::nullopt;
+        return map;
+    };
+    return host;
+}
+
+std::string Interpreter::resolve_magic_path(const std::string& name) const {
+    // ":bg/rest" -> magic_paths_["bg"] + "rest"
+    if (name.size() >= 2 && name[0] == ':') {
+        const size_t slash = name.find('/');
+        const std::string key = name.substr(1, slash == std::string::npos ? std::string::npos
+                                                                         : slash - 1);
+        const auto it = magic_paths_.find(key);
+        if (it != magic_paths_.end()) {
+            const std::string rest = slash == std::string::npos ? "" : name.substr(slash + 1);
+            std::string base = it->second;
+            if (!base.empty() && base.back() != '/') base.push_back('/');
+            return base + rest;
+        }
+    }
+    return name;
+}
+
+void Interpreter::seed_engine_variables_impl() {
+    variables_.set("s.engineversion", Value::make_string("4.00"));
+    variables_.set("s.windowsversion", Value::make_string("10.0"));
+    variables_.set("s.screen_width", Value::make_int(config_.stage_width));
+    variables_.set("s.screen_height", Value::make_int(config_.stage_height));
+    variables_.set("s.savepath", Value::make_string("save"));
+}
+
+bool Interpreter::fire_event(const std::string& event_name) {
+    return fire_event(event_name, {});
+}
+
+bool Interpreter::fire_event(const std::string& event_name,
+                             const std::map<std::string, std::string>& params) {
+    const auto it = event_handlers_.find(event_name);
+    if (it == event_handlers_.end() || it->second.empty()) return false;
+    // Event handlers follow the FPM (e, p) convention (store/restore/
+    // keyClickStart/exskip_end take the engine object as their first
+    // argument, like calllua rows); call_function passes the engine handle
+    // + the params table. Zero-arg handlers (vsync) ignore the extras.
+    try {
+        lua_bridge().call_function(it->second, params);
+    } catch (const oa::runtime::LuaError& e) {
+        // research/130: engine->script event (onEnterFrame=vsync, onSave=store,
+        // ...). One failing event abandons the dispatch; the frame loop keeps
+        // running (the original runtime's CallEvent logs and continues).
+        lua_bridge().report_dispatch_error("event", it->second, e.what());
+        return false;
+    }
+    return true;
+}
+
+void Interpreter::note_wait_reason(const Event& event) {
+    wait_reason_info_.clear();
+    if (event.kind != Event::Kind::Wait_) return;
+    const Wait& w = event.wait;
+    if (w.timed()) {
+        wait_reason_info_["time"] = std::to_string(now_ms() + uint64_t(w.timer_ms));
+    }
+    if (w.on_reveal_done) wait_reason_info_["textTween"] = "1";
+    if (w.reveal_clear) wait_reason_info_["textClearTween"] = "1";
+    if (w.stage == Wait::Stage::Se) wait_reason_info_["sound"] = w.target;
+    if (w.stage == Wait::Stage::VideoLayer) wait_reason_info_["video"] = w.target;
+}
+
+// ---------------------------------------------------------------------------
+// [var ...] application (simple + system= subset); shared by the var tag,
+// Lua e:tag{"var",...} and Lua-side cond evaluation.
+// ---------------------------------------------------------------------------
+
+bool Interpreter::apply_var(const std::map<std::string, std::string>& params) {
+    auto get = [&](const char* k) -> std::string {
+        const auto it = params.find(k);
+        return it == params.end() ? "" : it->second;
+    };
+    const ExpressionEvaluator eval(variables_);
+    // [var name="$expr" ...] builds the target variable name dynamically
+    // (framework: [var name="$t.lydialog.varname" data="1"] answers a dialog by
+    // writing t.yesno). An unresolved name wrote a literal "$..." variable and
+    // the caller's `[if estimate="$t.yesno"]` never saw the answer.
+    auto resolved_name = [&](const std::string& raw) -> std::string {
+        if (!raw.empty() && raw.front() == '$') {
+            try {
+                return eval.resolve_param_str(raw);
+            } catch (const std::exception&) {
+                return raw;
+            }
+        }
+        return raw;
+    };
+
+    if (get("writelocal") == "1") {
+        const std::string written = resolved_name(get("name"));
+        if (!written.empty()) note_local_write(written);
+    }
+
+    const auto sys = params.find("system");
+    if (sys == params.end()) {
+        // simple form: [var name=".." data=".."]
+        try {
+            variables_.set(resolved_name(get("name")), eval.resolve_param(get("data")));
+        } catch (const ExpressionError& e) {
+            std::fprintf(stderr, "[expr] var data -> empty: %s\n", e.what());
+            variables_.set(resolved_name(get("name")), Value::make_string(""));
+        }
+        return true;
+    }
+    const std::string& system = sys->second;
+    const std::string name = resolved_name(get("name"));
+    if (system == "os") {
+        const std::string os =
+            variables_.platform.empty() ? "unknown" : variables_.platform;
+        variables_.set(name, Value::make_string(os));
+        return true;
+    }
+    if (system == "delete") {
+        // Delete requires an explicit variable name. A nameless [var
+        if (name.empty()) return true;
+        auto erase_tree = [&](VariableStore::Map& m) {
+            for (auto it = m.begin(); it != m.end();) {
+                if (it->first == name || it->first.rfind(name + ".", 0) == 0) {
+                    it = m.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
+        erase_tree(variables_.local);
+        erase_tree(variables_.global);
+        erase_tree(variables_.temp);
+        erase_tree(variables_.system);
+        return true;
+    }
+    if (system == "var_exist") {
+        const std::string target = get("target");
+        bool exists = false;
+        if (get("local") == "1") {
+            exists = local_var_declared(target);
+        } else {
+            exists = variables_.get(target).has_value();
+        }
+        variables_.set(name, Value::make_bool(exists));
+        return true;
+    }
+    if (system == "random") {
+        const long long min_v = eval.resolve_param(get("min")).as_int().value_or(0);
+        const long long max_v = eval.resolve_param(get("max")).as_int().value_or(0);
+        if (max_v <= min_v) {
+            variables_.set(name, Value::make_int(min_v));
+        } else {
+            const uint64_t seed = now_ms() ^ 0x9E3779B97F4A7C15ull;
+            const uint64_t range = uint64_t(max_v - min_v + 1);
+            const long long v = min_v + (long long)((seed * 6364136223846793005ull + 1) % range);
+            variables_.set(name, Value::make_int(v));
+        }
+        return true;
+    }
+    if (system == "length") {
+        const std::string src = eval.resolve_param_str(get("source"));
+        const bool by_char = get("mode") == "1";
+        if (by_char) {
+            // count UTF-8 code points
+            size_t count = 0;
+            for (size_t i = 0; i < src.size();) {
+                const unsigned char c = (unsigned char)src[i];
+                i += (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : 4;
+                ++count;
+            }
+            variables_.set(name, Value::make_int((long long)count));
+        } else {
+            variables_.set(name, Value::make_int((long long)src.size()));
+        }
+        return true;
+    }
+    if (system == "explode") {
+        // [var name=N system=explode source=S delimiter=D] ->
+        const std::string src = eval.resolve_param_str(get("source"));
+        std::string delim = get("delimiter");
+        if (delim.empty()) {
+            const std::string code = get("string_char_delimiter");
+            if (!code.empty()) {
+                char* end = nullptr;
+                const long c = std::strtol(code.c_str(), &end, 10);
+                if (end != code.c_str() && c > 0 && c < 256) {
+                    delim.assign(1, static_cast<char>(c));
+                }
+            }
+        }
+        if (delim.empty()) delim = ",";
+        std::vector<std::string> parts;
+        size_t pos = 0;
+        for (;;) {
+            const size_t hit = src.find(delim, pos);
+            if (hit == std::string::npos) {
+                parts.push_back(src.substr(pos));
+                break;
+            }
+            parts.push_back(src.substr(pos, hit - pos));
+            pos = hit + delim.size();
+        }
+        variables_.set(name + ".size", Value::make_int((long long)parts.size()));
+        for (size_t i = 0; i < parts.size(); ++i) {
+            // CSV/分解值的数值语义：纯整数 token 落成 Int（原版变量是弱类型，
+            // 布局 CSV `slot_margin = 100,13` 之后要 `margin + width` 做算术）。
+            // 只认**规范整数**：带小数点的 token（层 id "110.10"、
+            // "1.80.mw.-1"）保持字符串，否则 110.10 会变成 110.1，层 id 对不上。
+            const std::string& p = parts[i];
+            bool is_int = !p.empty();
+            size_t d = 0;
+            if (p[0] == '-') d = 1;
+            if (d >= p.size()) is_int = false;
+            for (size_t k = d; is_int && k < p.size(); ++k)
+                if (p[k] < '0' || p[k] > '9') is_int = false;
+            int64_t iv = 0;
+            if (is_int) {
+                const auto r = std::from_chars(p.data() + d, p.data() + p.size(), iv);
+                is_int = r.ec == std::errc() && r.ptr == p.data() + p.size();
+                if (is_int && d == 1) iv = -iv;
+            }
+            variables_.set(name + "." + std::to_string(i),
+                           is_int ? Value::make_int(iv) : Value::make_string(p));
+        }
+        return true;
+    }
+    // 宿主数据面（层属性 / 回放记录 / 消息层标签……）：解释器只负责把结果
+    // 写进变量域，数据归 runtime。参数按表达式解析后再交给宿主。
+    if (hooks_.system_var) {
+        std::map<std::string, std::string> resolved_params;
+        for (const auto& [k, v] : params) {
+            if (!v.empty() && v.front() == '$') {
+                try {
+                    resolved_params[k] = eval.resolve_param_str(v);
+                    continue;
+                } catch (const std::exception&) {
+                    // 表达式坏了就按原文交给宿主，由它决定回退值。
+                }
+            }
+            resolved_params[k] = v;
+        }
+        if (auto writes = hooks_.system_var(system, name, resolved_params)) {
+            for (const auto& [key, value] : *writes) variables_.set(key, value);
+            return true;
+        }
+    }
+    // 这三个查询的契约是"没有宿主数据就保守给 0"——形状（size 标量）属于
+    // e:var 协议，留在解释器；数据属于宿主。
+    if (system == "get_backlog_size") {
+        variables_.set(name, Value::make_int(0));
+        return true;
+    }
+    if (system == "get_backlog_tags" || system == "get_message_tags") {
+        variables_.set(name + ".size", Value::make_int(0));
+        return true;
+    }
+    if (system == "unixtime") {
+        variables_.set(name,
+                       Value::make_int((long long)std::time(nullptr)));
+        return true;
+    }
+    if (system == "date") {
+        const nimbus::platform::LocalTime tm =
+            nimbus::platform::local_time(static_cast<int64_t>(std::time(nullptr)));
+        variables_.set(name + ".year", Value::make_int(tm.year));
+        variables_.set(name + ".month", Value::make_int(tm.month));
+        variables_.set(name + ".day", Value::make_int(tm.day));
+        variables_.set(name + ".hour", Value::make_int(tm.hour));
+        variables_.set(name + ".minute", Value::make_int(tm.minute));
+        variables_.set(name + ".second", Value::make_int(tm.second));
+        return true;
+    }
+    if (system == "file_exist" || system == "file_exists") {
+        const std::string file = eval.resolve_param_str(get("file"));
+        bool exists = false;
+        // save=1 的分支由宿主数据面（system_var）在入口接走：保存区不是工程
+        // 资源，不能拿 PFS 去探。
+        if (hooks_.resource_exists) {
+            exists = hooks_.resource_exists(resolve_magic_path(file));
+        } else if (hooks_.file_loader) {
+            exists = hooks_.file_loader(resolve_magic_path(file)).has_value();
+        }
+        variables_.set(name, Value::make_bool(exists));
+        return true;
+    }
+    if (system == "screen_width" || system == "screen_height") {
+        variables_.set(name, Value::make_int(system == "screen_width" ? config_.stage_width
+                                                                       : config_.stage_height));
+        return true;
+    }
+    // misc-A: backlog 查询桥（ HostQueryHooks，）。参
+    // 参数语义：name/page/id/allfont 均按原文取值（不解析表达式——
+    // apply_var_tag 的表达式参数表不含 id/page/name）；allfont 控制是否输出字体 tag。
+    // Remaining var system= keys (substr/explode/find/...) are added as their
+    // host services land; silently ignored for now.
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Queued-tag drain (flushes the pending tag queue)
+// ---------------------------------------------------------------------------
+
+std::optional<ExecutionResult> Interpreter::flush_tag_queue() {
+    // A queued [call] suspended the drain: the callee must run (and return)
+    // before the caller's remaining queued tags may execute — those tags were
+    // enqueued in the caller's context and their labels resolve there.
+    while (!tag_queue_.empty()) {
+        // 一条排队 tag（常见是 [calllua] 里 e:tag 了全屏影片）要停驻：
+        // 后面的队列属于下一步，不能抢在停驻前面跑。
+        if (auto parked = take_immediate_park()) return parked;
+        if (std::getenv("OA_LOADDBG"))
+            std::fprintf(stderr, "[ld] drain %s (left=%zu) at=%s@%zu origin='%s' label='%s'\n",
+                         tag_queue_.front().tag.c_str(), tag_queue_.size(),
+                         current_script_name_ ? current_script_name_->c_str() : "",
+                         current_line_, tag_queue_.front().origin_script.c_str(),
+                         tag_queue_.front().get("label") ? tag_queue_.front().get("label")->c_str()
+                                                         : "");
+        Instruction ins = std::move(tag_queue_.front());
+        tag_queue_.erase(tag_queue_.begin());
+        if (on_step) on_step(*current_script_name_, current_line_, ins);
+        // A queued jump/call carrying only a label belongs to the script that
+        // issued it (origin_script), not to wherever the drain has moved after
+        // the surrounding [return] burst — macro.iet's returnjump queues
+        // [jump label=lydialog_exec] from inside lyldialog.iet, and resolving
+        // it against the caller (config.iet) aborted with "label not found".
+        //
+        // 但框架还有**相反**的写法：`[lydialog]` 宏在 caller（dialog.iet）里
+        // 排一条 `[jump label="lydialog_exec"]`，紧接着 caller 自己就 `[return]`，
+        // 那条 jump 的落点是弹回 ly dialog.iet 之后的位置（原版把它存在帧的
+        // reservedCommands 里，帧结束才跑）。抢在 `[return]` 前面执行时两个
+        // 脚本都没有这个标签 —— 以前直接抛 ScriptError，整个 tick 返回 Error，
+        // 玩家看到的就是"点快一点就闪退"（语言页/设置页的连点重入都会踩到）。
+        //
+        // 规则：先按**当前**脚本解析（正常的同文件跳转），再退回排下它的脚本
+        // （跨文件宏）；两边都没有就把它留在队首，让脚本自己先往下走 —— 通常
+        // 下一行就是那条 [return]，弹帧时 restore_frame_queue 会把它交给
+        // caller，那边才有这个标签。
+        if ((ins.tag == "jump" || ins.tag == "goto") && !ins.get("file") && !ins.get("index") &&
+            ins.get("label")) {
+            const std::string label = *ins.get("label");
+            auto script_has_label = [this, &label](const std::string& name) {
+                if (name.empty()) return false;
+                const Script* s = get_script(name);
+                return s && s->get_label_line(label).has_value();
+            };
+            const std::string here = current_script_name_ ? *current_script_name_ : std::string();
+            if (!script_has_label(here)) {
+                if (script_has_label(ins.origin_script)) {
+                    ins.params["file"] = ins.origin_script;
+                } else {
+                    tag_queue_.insert(tag_queue_.begin(), std::move(ins));
+                    return std::nullopt; // 让当前帧先跑完（多半是 [return]）
+                }
+            }
+        } else if ((ins.tag == "jump" || ins.tag == "goto" || ins.tag == "call") &&
+                   !ins.get("file") && !ins.get("index") && !ins.origin_script.empty() &&
+                   ins.get("label")) {
+            const Script* origin = get_script(ins.origin_script);
+            if (origin && origin->get_label_line(*ins.get("label"))) {
+                ins.params["file"] = ins.origin_script;
+            }
+        }
+        // 队列 tag 默认按原样执行（框架的 stop/var/lyc 过滤器会自己再投递
+        // 一次，对排队命令重复套用会多停一拍）。例外是**带输入掩码的转场**：
+        // 框架的 trans 过滤器就是 t.eventfilter 的唯一复位点，而 sysbtn 的
+        // 子菜单转场是 Lua `e:enqueueTag{"trans"}` 排下的 —— 不套过滤器时
+        // 掩码永远停在 1，dock 建好的按钮一个都点不动。掩码为 0（或这个
+        // 框架根本没有掩码，例如 script.asb 系）时保持原样，避免过滤器额外
+        // 注入的 wait 改变无关动画的节拍。过滤器内部重投递的真转场带
+        // skip_filter，不会递归。
+        bool mask_armed = false;
+        if (const auto maskv = variables_.get("t.eventfilter")) {
+            mask_armed = maskv->to_display() != "0";
+        }
+        const bool run_filter =
+            !ins.skip_filter && ins.tag == "trans" && mask_armed;
+        const TagOutcome outcome = execute_tag(*this, ins, run_filter, /*from_script=*/false);
+        switch (outcome.kind) {
+            case TagOutcomeKind::Continue:
+                continue;
+            case TagOutcomeKind::Jump:
+            case TagOutcomeKind::JumpExternal: {
+                const bool external = outcome.kind == TagOutcomeKind::JumpExternal;
+                queued_saw_jump_ = true;
+                if (external && hooks_.exskip_jump_target)
+                    hooks_.exskip_jump_target(outcome.file);
+                // 一条**从 Lua 排下的** [jump] 是框架的"流程入口"：它进入的
+                // 那段脚本以自己的 [return] 结束，那个 return 必须落回被跳走
+                // 的那一页，而不是把调用链弹穿。
+                //
+                // 判据不是"换了文件"：原始 Artemis 的 `fn.push()` 就是在
+                // system/script.asb **内部**跳到 popfuncNN（同一个文件），它
+                // 的 [return] 同样要回到剧情页（NekoMiko：进 config 再回来
+                // 剧情卡死，就是这一跳没拿到回程帧，popfuncNN 末尾的
+                // [return] 在空栈上把脚本结束了）。
+                //
+                // 真正的判据：这一跳打断了一个**活着的页面停驻**，且当前不在
+                // 任何 [call] 里——在 [call] 里时那一帧自己负责回程（UI 界面
+                // 靠 ReturnStack()/[return] 关闭，多一层会吞掉那个 return）。
+                bool inside_call = false;
+                for (const auto& f : call_stack_) {
+                    if (f.id != 0) {
+                        inside_call = true;
+                        break;
+                    }
+                }
+                if (!inside_call && hooks_.jump_needs_return_frame &&
+                    hooks_.jump_needs_return_frame()) {
+                    if (call_stack_.size() >= 512) {
+                        throw ScriptError("jump", "jump: stack too deep (512)", 0);
+                    }
+                    save_frame_queue();
+                    CallFrame ret;
+                    ret.script = *current_script_name_;
+                    ret.return_line = current_line_;
+                    ret.id = next_frame_id_++;
+                    ret.anon = true; // 对外报空文件名（ReturnStack 的把手）
+                    call_stack_.push_back(std::move(ret));
+                    if (hooks_.frame_pushed) hooks_.frame_pushed();
+                }
+                if (!external) {
+                    arrived_by_jump_ = true;
+                    current_line_ = outcome.line;
+                    continue;
+                }
+                load_external_script(outcome.file);
+                const Script* t = get_script(outcome.file);
+                const auto line = t->get_label_line(outcome.label);
+                if (!line) {
+                    throw ScriptError("label", "jump: label not found: " + outcome.label, 0);
+                }
+                current_script_name_ = outcome.file;
+                current_line_ = *line;
+                arrived_by_jump_ = true;
+                continue;
+            }
+            case TagOutcomeKind::Call: {
+                queued_saw_call_ = true;
+                if (outcome.label.empty() && outcome.file.empty()) {
+                    throw ScriptError("label", "call: missing label", 0);
+                }
+                if (call_stack_.size() >= 512) {
+                    throw ScriptError("call", "call: stack too deep (512)", 0);
+                }
+                // queued call: return_line = current_line (do NOT add 1)
+                const uint64_t frame_id = next_frame_id_++;
+                // 队列归帧：排在 [call] 后面的 tag 属于调用者，必须等被调方
+                // [return] 之后才执行（原版 reservedCommands 就是这个顺序）。
+                // 以前只对**无标签**的 call 暂存，带标签的宏 call 会先被
+                // 连续 drain 成多层帧、再按 LIFO 跑 body —— 框架一次排下
+                // `sysbtn_del / sysbtn_init / sysbtn_set` 时实际顺序变成
+                // set→init→del，最后 del 把刚建好的按钮整棵删掉（dock 打开
+                // 后菜单不出现）。
+                const std::string target = outcome.file.empty() ? *current_script_name_
+                                                                : outcome.file;
+                if (!outcome.file.empty()) load_external_script(target);
+                const Script* t = get_script(target);
+                const auto line = t->get_label_line(outcome.label);
+                if (!line) {
+                    throw ScriptError("label", "call: label not found: " + outcome.label, 0);
+                }
+                // 框架的「ダミーコール」作用域（macro.iet *dummy / *dm）：
+                //   e:tag{"call", file, label="dummy"} … e:tag{"return"}
+                // call 只负责压一层局部变量作用域，真正的收尾是同一批排队
+                // tag 末尾的 [return]。绝不能进入 dummy 体：它本身就是一个
+                // [return]，会把作用域提前弹掉，队列里的 [return] 随即弹穿
+                // 调用者（共通終了処理/タイトルバック 都被弹回菜单，[exit]/
+                // [reset] 永远走不到）。这里压一个**空队列**帧，让调用者的
+                // 队列继续在这层作用域上排空，由那条 [return] 正常弹回。
+                const bool bare_return_label =
+                    *line < t->instructions.size() && t->instructions[*line].tag == "return";
+                // 只有当同一批排队 tag 里还有收尾的 [return] 时才按"作用域"
+                // 处理；没有 return 的 dummy call 走普通调用（body 自弹）。
+                const bool scope_call =
+                    bare_return_label &&
+                    std::any_of(tag_queue_.begin(), tag_queue_.end(),
+                                [](const Instruction& q) { return q.tag == "return"; });
+                CallFrame qframe;
+                qframe.script = *current_script_name_;
+                qframe.return_line = current_line_;
+                qframe.id = frame_id;
+                qframe.call_line = current_line_;
+                if (scope_call) {
+                    queue_stack_.emplace_back();
+                    call_stack_.push_back(std::move(qframe));
+                } else {
+                    save_frame_queue();
+                    call_stack_.push_back(std::move(qframe));
+                }
+                // A handler-issued call takes the current execution over: the
+                // frame push moves the live park into the context stack, so the
+                // caller resumes exactly where it was on [return].
+                if (hooks_.frame_pushed) hooks_.frame_pushed();
+                current_script_name_ = target;
+                current_line_ = *line;
+                arrived_by_jump_ = true;
+                continue;
+            }
+            case TagOutcomeKind::Return: {
+                // 一条排队的 [return] 只能弹到"排下它的那一层"：事件处理会话
+                // 排的 tag 带地板，宏的 return 突发不许弹穿玩家正在读的那一页。
+                // 地板挂在指令自己身上（谁排的谁负责），不再需要全局 floor 状态。
+                if (ins.floor_depth != Instruction::kNoFloor &&
+                    call_stack_.size() <= ins.floor_depth) {
+                    continue;
+                }
+                if (!call_stack_.empty()) {
+                    const std::string origin_script =
+                        current_script_name_ ? *current_script_name_ : "";
+                    const CallFrame frame = call_stack_.back();
+                    call_stack_.pop_back();
+                    restore_frame_queue(); // 这一帧剩下的 tag 随帧作废
+                    restore_macro_params(call_stack_.size() + 1);
+                    current_script_name_ = frame.script;
+                    current_line_ = frame.return_line;
+                    (void)origin_script;
+                    // A frame that carried a suspended park resumes the caller
+                    // context right here: stop the drain (the restored wait
+                    // owns the next input).
+                    if (hooks_.frame_popped && hooks_.frame_popped())
+                        return ExecutionResult::ParkRestored;
+                    continue;
+                }
+                // A queued [return] with an empty stack ENDS the script.
+                return ExecutionResult::Completed;
+            }
+            case TagOutcomeKind::WaitEvent:
+            case TagOutcomeKind::CustomEvent: {
+                const CallbackResult cr = callback_(outcome.event);
+                if (cr == CallbackResult::Continue) continue;
+                if (cr == CallbackResult::Pause) {
+                    last_wait_from_queue_ = true;
+                    note_wait_reason(outcome.event);
+                    last_wait_event_ = outcome.event;
+                    note_stable_park();
+                    return ExecutionResult::Wait;
+                }
+                throw ScriptError("aborted", "callback aborted", 0);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void Interpreter::flush_pending_text_tags() {
+    // A sync metric var evaluates at ITS position in the ordered tag
+    for (size_t i = 0; i < tag_queue_.size();) {
+        Instruction ins = std::move(tag_queue_[i]);
+        tag_queue_.erase(tag_queue_.begin() + i);
+        if (on_step) on_step(*current_script_name_, current_line_, ins);
+        const TagOutcome outcome = execute_tag(*this, ins, false, /*from_script=*/false);
+        switch (outcome.kind) {
+            case TagOutcomeKind::Continue:
+                break;
+            case TagOutcomeKind::Jump:
+            case TagOutcomeKind::JumpExternal:
+            case TagOutcomeKind::Call:
+            case TagOutcomeKind::Return:
+                tag_queue_.insert(tag_queue_.begin(), std::move(ins));
+                i = tag_queue_.size();
+                break;
+            case TagOutcomeKind::WaitEvent:
+            case TagOutcomeKind::CustomEvent: {
+                // A queued tag paused the runtime — the var behind it would
+                // not have been reached; let the normal drain own the wait.
+                const CallbackResult cr = callback_(outcome.event);
+                if (cr != CallbackResult::Continue) i = tag_queue_.size();
+                break;
+            }
+        }
+        if (i >= tag_queue_.size()) break;
+        // Erasing shifts the tail; re-examine the same index.
+    }
+}
+
+} // namespace oa::runtime

@@ -1,0 +1,868 @@
+#include "core/render/font.h"
+#include "core/render/render_host.h"
+#include "core/render/render_list.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+// 字体
+namespace oa::render {
+
+namespace {
+// Case-insensitive extension check for candidate font files.
+bool is_font_file(const std::string& name) {
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return false;
+    const std::string ext = name.substr(dot);
+    if (ext.size() != 4) return false;
+    char c1 = (char)tolower((unsigned char)ext[1]);
+    char c2 = (char)tolower((unsigned char)ext[2]);
+    char c3 = (char)tolower((unsigned char)ext[3]);
+    return (c1 == 't' && c2 == 't' && c3 == 'f') ||
+           (c1 == 'o' && c2 == 't' && c3 == 'f');
+}
+/// style 词门控（FPM 系 [font style="outline,shadow"]）。
+bool style_word_on(const oa::render::FontDesc& f, const char* word) {
+    const std::string style = f.get_or("style", "");
+    return style.find(word) != std::string::npos;
+}
+/// 数值边缘键的**宽度/偏移**语义（现象 J+）。
+/// 键值即像素量：`outline=N` → 描边宽度 N px（N≥1）、`shadow=N` → 偏移 N px；
+/// 真值词（on/true/yes）→ 1；0/缺失/不可解析 → 不启用。
+/// 曾把键值降级为"仅 1/on 才算开、宽度恒 1px hairline"的做法已撤销（实机判据：
+/// 描边本该存在，"边框断裂"才是被误判为异常黑边的根本原因 ⇒ 键值恢复量纲）。
+bool numeric_edge_amount(const oa::render::FontDesc& f, const char* key, double* amount) {
+    const std::string* v = f.get(key);
+    if (!v) return false;
+    std::string s = *v;
+    // trim
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' ||
+                     s[e - 1] == '\n'))
+        --e;
+    s = s.substr(b, e - b);
+    std::string low = s;
+    std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+    if (low == "on" || low == "true" || low == "yes") {
+        *amount = 1.0;
+        return true;
+    }
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const double d = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || !std::isfinite(d) || d < 1.0) return false;
+    *amount = d;
+    return true;
+}
+} // namespace
+
+bool raster_edge_alpha(FT_Library lib, FT_Stroker stroker, FT_Face face,
+    int ppem, uint32_t cp, double width_px, EdgeEncoding enc, bool cover_fill,
+    EdgeBitmap* out)
+{
+    (void)lib;
+    if (!face || !out || width_px < 1.0 || ppem < 1) return false;
+    out->alpha.clear();
+    out->width = out->height = out->left = out->top = 0;
+    if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)ppem) != 0) return false;
+    bool have_ring = false;
+    // ── 首选：FT_Stroker 对（hinted）字形轮廓向外描边 ──────────────
+    // 与填充位图同用 FT_LOAD_DEFAULT 的轮廓 ⇒ 环内沿 = 填充外沿，无缝；
+    // StrokeBorder(inside=false) 只保留外扩半边，厚度 = width px。
+    if (enc == EdgeEncoding::Stroke && stroker) {
+        if (FT_Load_Char(face, (FT_ULong)cp, FT_LOAD_NO_BITMAP | FT_LOAD_DEFAULT) == 0 &&
+            face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+            FT_Glyph glyph = nullptr;
+            if (FT_Get_Glyph(face->glyph, &glyph) == 0) {
+                FT_Stroker_Set(stroker, (FT_Fixed)std::lround(width_px * 64.0),
+                    FT_STROKER_LINECAP_ROUND, FT_STROKER_LINEJOIN_ROUND, 0);
+                if (FT_Glyph_StrokeBorder(&glyph, stroker, 0, 1) == 0) {
+                    // 成功：glyph 已是外扩边框轮廓（原轮廓已随 destroy=1 释放）。
+                    if (FT_Glyph_To_Bitmap(&glyph, FT_RENDER_MODE_NORMAL, nullptr, 1) == 0) {
+                        const FT_BitmapGlyph bg = (const FT_BitmapGlyph)glyph;
+                        const FT_Bitmap& bm = bg->bitmap;
+                        if (bm.width > 0 && bm.rows > 0) {
+                            out->width = (int)bm.width;
+                            out->height = (int)bm.rows;
+                            out->left = bg->left;
+                            out->top = bg->top;
+                            out->alpha.assign(size_t(bm.width) * bm.rows, 0);
+                            const int pitch = bm.pitch;
+                            for (unsigned y = 0; y < bm.rows; ++y) {
+                                const uint8_t* src = bm.buffer +
+                                    (pitch >= 0 ? (long)y * pitch : -(long)y * pitch);
+                                for (unsigned x = 0; x < bm.width; ++x)
+                                    out->alpha[size_t(y) * bm.width + x] = src[x];
+                            }
+                            have_ring = true;
+                        }
+                    }
+                }
+                if (!have_ring) FT_Done_Glyph(glyph);
+            }
+        }
+        // 非轮廓字形（内嵌位图字体等）→ 落到膨胀退路
+    }
+    if (!have_ring) {
+    // ── 退路：全向圆盘膨胀（源 = 已渲染 alpha 位图，盒外扩 r px 防裁切）──
+    if (FT_Load_Char(face, (FT_ULong)cp, FT_LOAD_RENDER) != 0) return false;
+    const FT_Bitmap& bm = face->glyph->bitmap;
+    if (bm.width == 0 || bm.rows == 0) return false;
+    const int r = (int)std::lround(width_px);
+    const int pitch = bm.pitch;
+    auto src_at = [&](int x, int y) -> int {
+        if (x < 0 || y < 0 || x >= (int)bm.width || y >= (int)bm.rows) return 0;
+        const uint8_t* row = bm.buffer + (pitch >= 0 ? (long)y * pitch : -(long)y * pitch);
+        return row[x];
+    };
+    out->width = (int)bm.width + 2 * r;
+    out->height = (int)bm.rows + 2 * r;
+    out->left = face->glyph->bitmap_left - r;
+    out->top = face->glyph->bitmap_top + r;
+    out->alpha.assign(size_t(out->width) * out->height, 0);
+    for (int y = 0; y < out->height; ++y) {
+        for (int x = 0; x < out->width; ++x) {
+            uint8_t best = 0;
+            for (int dy = -r; dy <= r; ++dy) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (dx * dx + dy * dy > r * r) continue; // 圆盘
+                    const int a = src_at(x - r + dx, y - r + dy);
+                    if (a > best) best = (uint8_t)a;
+                }
+            }
+            out->alpha[size_t(y) * out->width + x] = best;
+        }
+    }
+    } // !have_ring（膨胀退路）
+    // ── 并入字形自身位图（cover_fill）：描边色须盖住字形自身的 AA 边，
+    // 否则环内沿与字形之间留 1px 亮缝（FT smooth 渲染的 AA 边可越出 hinted
+    // 轮廓 ≤1px，落在环的孔内）。只在"字形墨迹"处补 255，故不会把环外扩到
+    // 字形轮廓之外（不改变描边的外沿宽度）。
+    if (cover_fill && out->width > 0 && out->height > 0) {
+        if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)ppem) == 0 &&
+            FT_Load_Char(face, (FT_ULong)cp, FT_LOAD_RENDER) == 0 &&
+            face->glyph->bitmap.width > 0 && face->glyph->bitmap.rows > 0) {
+            const FT_Bitmap& fbm = face->glyph->bitmap;
+            const int fl = face->glyph->bitmap_left, ft = face->glyph->bitmap_top;
+            const int fpitch = fbm.pitch;
+            const int cmin = std::min(out->left, fl);
+            const int cmax = std::max(out->left + out->width, fl + (int)fbm.width);
+            const int tmax = std::max(out->top, ft);
+            const int tmin = std::min(out->top - out->height, ft - (int)fbm.rows);
+            EdgeBitmap n;
+            n.width = cmax - cmin;
+            n.height = tmax - tmin;
+            n.left = cmin;
+            n.top = tmax;
+            n.alpha.assign(size_t(n.width) * n.height, 0);
+            for (int j = 0; j < out->height; ++j)
+                for (int i = 0; i < out->width; ++i)
+                    n.alpha[size_t(n.top - 1 - (out->top - 1 - j)) * n.width +
+                            (out->left + i - n.left)] =
+                        out->alpha[size_t(j) * out->width + i];
+            for (unsigned j = 0; j < fbm.rows; ++j) {
+                const uint8_t* row = fbm.buffer +
+                    (fpitch >= 0 ? (long)j * fpitch : -(long)j * fpitch);
+                for (unsigned i = 0; i < fbm.width; ++i) {
+                    if (row[i] == 0) continue;
+                    n.alpha[size_t(n.top - 1 - (ft - 1 - (int)j)) * n.width +
+                            (fl + (int)i - n.left)] = 255;
+                }
+            }
+            *out = std::move(n);
+        }
+    }
+    return true;
+}
+
+FontSystem::FontSystem(const oa::fs::IFileSystem* fs, oa::render::RenderHost* host,
+                       const oa::render::TextEngine* text)
+    : fs_(fs), host_(host), text_(text)
+{
+    if (FT_Init_FreeType(&ft_lib) != 0) {
+        std::fprintf(stderr, "[app] freetype init failed\n");
+        ft_lib = nullptr;
+        return;
+    }
+    // Stroke uses the same FT library; fallback is disk dilation.
+    if (FT_Stroker_New(ft_lib, &stroker_) != 0) stroker_ = nullptr;
+    // Default face: engine font, then project font/ listing, then candidates.
+    std::string chosen;
+    auto try_load = [&](const std::string& logical) -> bool {
+        auto fb = fs->read(logical);
+        if (!fb) return false;
+        FaceEntry fe;
+        fe.bytes = *fb;
+        if (FT_New_Memory_Face(ft_lib, fe.bytes.data(), (FT_Long)fe.bytes.size(), 0,
+                               &fe.face) != 0)
+            return false;
+        default_face = fe.face;
+        font_faces[kDefaultFace] = std::move(fe);
+        chosen = logical;
+        return true;
+    };
+    if (!try_load(std::string(oa::render::kDefaultFontFile))) {
+        bool found = false;
+        if (auto files = fs->list("font")) {
+            std::sort(files->begin(), files->end());
+            for (const auto& name : *files) {
+                if (!is_font_file(name)) continue;
+                if (try_load("font/" + name)) { found = true; break; }
+            }
+        }
+        if (!found) {
+            for (const char* cand : {"font/GenJyuuGothic-Bold.ttf",
+                                     "font/GenJyuuGothic-Monospace-Bold.ttf",
+                                     "font/sourcehansans-medium.otf"}) {
+                if (try_load(cand)) break;
+            }
+        }
+    }
+    if (default_face)
+        std::printf("[app] freetype default font ready: %s\n", chosen.c_str());
+}
+
+FontSystem::~FontSystem()
+{
+    atlas_reset();
+    for (auto& [k, fe] : font_faces)
+        if (fe.face) FT_Done_Face(fe.face);
+    if (stroker_) FT_Stroker_Done(stroker_);
+    if (ft_lib) FT_Done_FreeType(ft_lib);
+}
+
+void FontSystem::atlas_reset()
+{
+    if (backend_) {
+        for (AtlasPage& p : atlas_pages_)
+            if (p.tex) backend_->destroy_texture(p.tex);
+    }
+    atlas_pages_.clear();
+    glyph_cache.clear();
+    edge_cache.clear();
+}
+
+void FontSystem::release_backend_resources() { atlas_reset(); }
+
+FT_Face FontSystem::load_font_face(const std::string& logical)
+{
+    if (!ft_lib) return nullptr;
+    if (logical.empty()) return nullptr;
+    const auto fit = font_faces.find(logical);
+    if (fit != font_faces.end()) return fit->second.face;
+    // 候选：原路径 / .otf / .ttf（face 可带 magic 前缀）
+    std::optional<std::vector<uint8_t>> bytes;
+    std::string resolved_name = logical;
+    
+    for (const std::string& cand :
+        { logical, logical + ".otf", logical + ".ttf" }) {
+        std::string r = host_ ? host_->resolve_magic_path(cand) : cand;
+        if (auto b = fs_->read(r)) {
+            bytes = b;
+            resolved_name = r;
+            break;
+        }
+    }
+
+    if (!bytes) return nullptr;
+    FaceEntry fe;
+    fe.bytes = *bytes;
+    FT_Face face = nullptr;
+    if (FT_New_Memory_Face(ft_lib, fe.bytes.data(), (FT_Long)fe.bytes.size(), 0,
+        &face) != 0) {
+        return nullptr;
+    }
+    fe.face = face;
+    font_faces[logical] = std::move(fe);
+    return font_faces[logical].face;
+}
+
+FT_Face FontSystem::face_for(const oa::render::FontDesc& f)
+{
+    const std::string face = f.face();
+    FT_Face r = face.empty() ? default_face : load_font_face(face);
+    if (!r) r = default_face; // 缺字形回退：脚本字体缺失 → 默认字体
+    return r;
+}
+
+uint32_t FontSystem::utf8_next(const std::string& s, size_t& i)
+{
+    if (i >= s.size()) return 0;
+    const uint8_t c = (uint8_t)s[i];
+    if (c < 0x80) {
+        ++i;
+        return c;
+    }
+    int extra = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : 3;
+    uint32_t cp = c & (extra == 1 ? 0x1F : extra == 2 ? 0x0F : 0x07);
+    for (int k = 1; k <= extra && i + k < s.size(); ++k)
+        cp = (cp << 6) | ((uint8_t)s[i + k] & 0x3F);
+    i += extra + 1;
+    return cp;
+}
+
+int FontSystem::raster_ppem(FT_Face face, double size)
+{
+    if (face) {
+        const long upem = (long)face->units_per_EM;
+        const long hh = (long)face->ascender - (long)face->descender; // desc<0
+        if (upem > 0 && hh > 0 && size > 0.0) {
+            const double ppem = size * double(upem) / double(hh);
+            if (ppem >= 1.0) return (int)std::lround(ppem);
+        }
+    }
+    return (int)std::lround(size);
+}
+
+FontSystem::GlyphMeasure FontSystem::measure_glyph(const FontDesc& f, uint32_t cp)
+{
+    GlyphMeasure gm;
+    const double size = f.size();
+    FT_Face face = face_for(f);
+    if (!face) {
+        // 字体未就绪：字号方块占位（绘制面此时本就不出字形）。
+        gm.ppem = raster_ppem(nullptr, size);
+        gm.advance = size;
+        gm.ink_w = size;
+        gm.ink_h = size;
+        gm.ascent = size;
+        return gm;
+    }
+    const int ppem = raster_ppem(face, size);
+    gm.ppem = double(ppem);
+    if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)ppem) != 0 ||
+        FT_Load_Char(face, (FT_ULong)cp, FT_LOAD_DEFAULT) != 0) {
+        gm.advance = size;
+        gm.ink_w = size;
+        gm.ink_h = size;
+        gm.ascent = face->size ? double(face->size->metrics.ascender) / 64.0 : size;
+        return gm;
+    }
+    const double adv = double(face->glyph->advance.x) / 64.0;
+    gm.advance = adv > 0.0 ? adv : 0.0;
+    // 墨迹框宽/高（metrics.* = outline 包围盒比例语义；空格等无墨迹 → 0）。
+    gm.ink_w = double(face->glyph->metrics.width) / 64.0;
+    gm.ink_h = double(face->glyph->metrics.height) / 64.0;
+    gm.ascent = face->size ? double(face->size->metrics.ascender) / 64.0 : size;
+    // 绘制落点：x = 左 bearing（bitmap_left）；行内上偏移 = ascent − bitmap_top
+    // （对应 offset_y = sf.ascent + px_bounds.min.y）。
+    gm.offset_x = double(face->glyph->bitmap_left);
+    gm.offset_y = gm.ascent - double(face->glyph->bitmap_top);
+    return gm;
+}
+
+oa::render::CharMetrics FontSystem::metrics_for(const FontDesc& f, uint32_t cp)
+{
+    oa::render::CharMetrics m;
+    const GlyphMeasure g = measure_glyph(f, cp);
+    m.advance = g.advance; // 0 步进字形保持 0（同 advance_x）
+    m.width = g.ink_w;     // 换行判定宽（0 = 无墨迹，不触发换行）
+    m.height = g.ink_h;
+    return m;
+}
+
+static CharMetrics metrics_fn(void* userdata, const oa::render::FontDesc& f, uint32_t cp)
+{
+    return static_cast<FontSystem*>(userdata)->metrics_for(f, cp);
+}
+
+namespace {
+// 字形图集页尺寸与边缘延伸：1px 延伸让线性过滤在字形边缘与单纹理 clamp
+// 采样一致，同时避免相邻字形之间互相渗色。1024 页（4MB）在保证大字号 /
+// 描边字形仍能容纳的前提下，控制半满页的显存浪费。
+constexpr int kGlyphAtlasSize = 1024;
+constexpr int kGlyphAtlasPad = 1;
+} // namespace
+
+FontSystem::CachedGlyph FontSystem::atlas_add(const uint8_t* alpha, int pitch,
+                                              int w, int h, int bitmap_left,
+                                              int bitmap_top)
+{
+    CachedGlyph out;
+    if (!backend_ || !alpha || w <= 0 || h <= 0) return out;
+    const int aw = w + 2 * kGlyphAtlasPad;
+    const int ah = h + 2 * kGlyphAtlasPad;
+    if (aw > kGlyphAtlasSize || ah > kGlyphAtlasSize) return out;
+    int px = 0, py = 0;
+    TextureRef tex = nullptr;
+    bool placed = false;
+    if (!atlas_pages_.empty()) {
+        AtlasPage& p = atlas_pages_.back();
+        int nx = p.pen_x, ny = p.pen_y, nrow = p.row_h;
+        if (nx + aw > kGlyphAtlasSize) {
+            nx = 0;
+            ny += nrow;
+            nrow = 0;
+        }
+        if (ny + ah <= kGlyphAtlasSize) {
+            px = nx;
+            py = ny;
+            p.pen_x = nx + aw;
+            p.pen_y = ny;
+            p.row_h = std::max(nrow, ah);
+            tex = p.tex;
+            placed = true;
+        }
+    }
+    if (!placed) {
+        AtlasPage p;
+        p.tex = backend_->create_texture(kGlyphAtlasSize, kGlyphAtlasSize,
+                                         TextureAccess::Static);
+        if (!p.tex) return out;
+        backend_->set_texture_blend(p.tex, BlendMode::Blend);
+        p.pen_x = aw;
+        p.pen_y = 0;
+        p.row_h = ah;
+        atlas_pages_.push_back(p);
+        tex = p.tex;
+        px = 0;
+        py = 0;
+    }
+    std::vector<uint8_t> rgba(size_t(aw) * size_t(ah) * 4);
+    for (int oy = 0; oy < ah; ++oy) {
+        const int sy = std::clamp(oy - kGlyphAtlasPad, 0, h - 1);
+        const uint8_t* srow = alpha + size_t(sy) * size_t(pitch);
+        uint8_t* drow = rgba.data() + size_t(oy) * size_t(aw) * 4;
+        for (int ox = 0; ox < aw; ++ox) {
+            const int sx = std::clamp(ox - kGlyphAtlasPad, 0, w - 1);
+            drow[ox * 4 + 0] = 255;
+            drow[ox * 4 + 1] = 255;
+            drow[ox * 4 + 2] = 255;
+            drow[ox * 4 + 3] = srow[sx];
+        }
+    }
+    backend_->update_texture_rect(tex, px, py, aw, ah, rgba.data(), aw * 4);
+    const float inv = 1.0f / float(kGlyphAtlasSize);
+    out.atlas = tex;
+    out.u0 = float(px + kGlyphAtlasPad) * inv;
+    out.v0 = float(py + kGlyphAtlasPad) * inv;
+    out.u1 = float(px + kGlyphAtlasPad + w) * inv;
+    out.v1 = float(py + kGlyphAtlasPad + h) * inv;
+    out.w = w;
+    out.h = h;
+    out.bitmap_left = bitmap_left;
+    out.bitmap_top = bitmap_top;
+    return out;
+}
+
+FontSystem::CachedGlyph FontSystem::glyph_slot(FT_Face face, double size,
+                                               uint32_t cp)
+{
+    CachedGlyph none;
+    if (!face || !backend_) return none;
+    char keybuf[96];
+    std::snprintf(keybuf, sizeof(keybuf), "%p\t%d\t%u", (void*)face,
+        raster_ppem(face, size), cp);
+    const std::string key = keybuf;
+    const auto it = glyph_cache.find(key);
+    if (it != glyph_cache.end()) return it->second;
+    CachedGlyph cg;
+    const int ppem = raster_ppem(face, size);
+    if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)ppem) == 0 &&
+        FT_Load_Char(face, (FT_ULong)cp, FT_LOAD_RENDER) == 0) {
+        const FT_Bitmap& bm = face->glyph->bitmap;
+        if (bm.width > 0 && bm.rows > 0) {
+            std::vector<uint8_t> alpha(size_t(bm.width) * bm.rows);
+            for (unsigned y = 0; y < bm.rows; ++y) {
+                const uint8_t* row = bm.buffer +
+                    (bm.pitch >= 0 ? (long)y * bm.pitch : -(long)y * bm.pitch);
+                for (unsigned x = 0; x < bm.width; ++x)
+                    alpha[size_t(y) * bm.width + x] = row[x];
+            }
+            cg = atlas_add(alpha.data(), (int)bm.width, (int)bm.width,
+                           (int)bm.rows, face->glyph->bitmap_left,
+                           face->glyph->bitmap_top);
+        }
+    }
+    glyph_cache[key] = cg; // 缺字形/栅格失败 → 空槽占位（不再重试）
+    return cg;
+}
+
+FontSystem::CachedGlyph FontSystem::edge_slot(FT_Face face, double size,
+                                              uint32_t cp, double width_px)
+{
+    CachedGlyph none;
+    if (!face || !backend_ || width_px < 1.0) return none;
+    const int ppem = raster_ppem(face, size);
+    char keybuf[128];
+    std::snprintf(keybuf, sizeof(keybuf), "%p\t%d\t%u\t%.2f", (void*)face, ppem,
+        cp, width_px);
+    const std::string key = keybuf;
+    const auto it = edge_cache.find(key);
+    if (it != edge_cache.end()) return it->second;
+    CachedGlyph cg;
+    EdgeBitmap eb;
+    // cover_fill=true：描边色盖住字形自身 AA 边（防环内亮缝），见头文件。
+    if (raster_edge_alpha(ft_lib, stroker_, face, ppem, cp, width_px,
+                          EdgeEncoding::Stroke, true, &eb)) {
+        cg = atlas_add(eb.alpha.data(), eb.width, eb.width, eb.height, eb.left,
+                       eb.top);
+    }
+    edge_cache[key] = cg;
+    return cg;
+}
+
+std::optional<oa::render::Rgba> FontSystem::parse_rgb(const std::string& raw)
+{
+    auto hex = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+        };
+    std::string v = raw;
+    if (v.size() > 1 && v[0] == '#') v = v.substr(1);
+    if (v.size() > 2 && v[0] == '0' && (v[1] == 'x' || v[1] == 'X'))
+        v = v.substr(2);
+    else if (v.size() > 1 && v[0] == 'x')
+        v = v.substr(1);
+    else if (v.size() == 7 && v[0] == '0')
+        v = v.substr(1); // Artemis "0RRGGBB"
+    if (v.size() == 6 && std::all_of(v.begin(), v.end(),
+        [&](char ch) { return hex(ch) >= 0; })) {
+        oa::render::Rgba c;
+        c.r = (uint8_t)(hex(v[0]) * 16 + hex(v[1]));
+        c.g = (uint8_t)(hex(v[2]) * 16 + hex(v[3]));
+        c.b = (uint8_t)(hex(v[4]) * 16 + hex(v[5]));
+        c.a = 255;
+        return c;
+    }
+    // Lua value_to_string converts 0xffffff → "16777215" (decimal integer).
+    if (!v.empty() && std::all_of(v.begin(), v.end(),
+        [](char ch) { return ch >= '0' && ch <= '9'; })) {
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(v.c_str(), &end, 10);
+        if (end == v.c_str() + v.size() && n <= 0xFFFFFF) {
+            oa::render::Rgba c;
+            c.r = (uint8_t)((n >> 16) & 0xFF);
+            c.g = (uint8_t)((n >> 8) & 0xFF);
+            c.b = (uint8_t)(n & 0xFF);
+            c.a = 255;
+            return c;
+        }
+    }
+    return std::nullopt;
+}
+
+oa::render::Rgba FontSystem::text_color(const oa::render::FontDesc& f)
+{
+    oa::render::Rgba c{ 0, 0, 0, 255 };
+    const std::string col = f.color();
+    if (const auto p = parse_rgb(col)) c = *p;
+    return c;
+}
+
+void FontSystem::style_colors(const oa::render::FontDesc& f, oa::render::Rgba* shadow,
+    oa::render::Rgba* outline)
+{
+    *shadow = oa::render::Rgba{ 0, 0, 0, 96 };
+    *outline = oa::render::Rgba{ 0, 0, 0, 255 };
+    if (const std::string* v = f.get("shadowcolor"))
+        if (const auto p = parse_rgb(*v)) *shadow = *p;
+    if (const std::string* v = f.get("outlinecolor"))
+        if (const auto p = parse_rgb(*v)) *outline = *p;
+}
+
+namespace {
+inline void oa_fnv_bytes(uint64_t& h, const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+}
+inline void oa_fnv_u64(uint64_t& h, uint64_t v) { oa_fnv_bytes(h, &v, sizeof v); }
+inline void oa_fnv_strmap(uint64_t& h, const std::map<std::string, std::string>& m) {
+    oa_fnv_u64(h, m.size());
+    for (const auto& [k, v] : m) {
+        oa_fnv_bytes(h, k.data(), k.size());
+        oa_fnv_bytes(h, v.data(), v.size());
+    }
+}
+inline void oa_fnv_double(uint64_t& h, double v) { oa_fnv_bytes(h, &v, sizeof v); }
+} // namespace
+
+uint64_t FontSystem::layout_key(const oa::render::MessageLayer& ml) const {
+    uint64_t h = 1469598103934665603ull;
+    oa_fnv_u64(h, ml.generation);
+    oa_fnv_u64(h, ml.positioned ? 1u : 0u);
+    oa_fnv_double(h, ml.left);
+    oa_fnv_double(h, ml.top);
+    oa_fnv_double(h, ml.width);
+    oa_fnv_double(h, ml.height);
+    oa_fnv_strmap(h, ml.font.raw);
+    oa_fnv_u64(h, ml.font_stack.size());
+    for (const auto& f : ml.font_stack) oa_fnv_strmap(h, f.raw);
+    oa_fnv_u64(h, ml.page.size());
+    for (const auto& u : ml.page) {
+        oa_fnv_u64(h, uint64_t(u.kind));
+        oa_fnv_bytes(h, u.data.data(), u.data.size());
+        oa_fnv_bytes(h, u.ruby_annotation.data(), u.ruby_annotation.size());
+        oa_fnv_strmap(h, u.font.raw);
+    }
+    // Layout-wide config ([prohibit]/[wordparts]/[indent]).
+    const oa::render::LayoutConfig& cfg = text_->layout_config();
+    oa_fnv_bytes(h, cfg.prohibit_head.data(), cfg.prohibit_head.size());
+    oa_fnv_bytes(h, cfg.prohibit_foot.data(), cfg.prohibit_foot.size());
+    oa_fnv_bytes(h, cfg.wordparts.data(), cfg.wordparts.size());
+    oa_fnv_bytes(h, cfg.indent_pair.data(), cfg.indent_pair.size());
+    oa_fnv_u64(h, uint64_t(int64_t(cfg.indent_range)));
+    oa_fnv_u64(h, cfg.indent_nest ? 1u : 0u);
+    return h;
+}
+
+/// The laid-out page for `ml`, re-laid only when a layout input changed.
+const oa::render::LaidPage& FontSystem::cached_page(
+    const oa::render::MessageLayer& ml) const {
+    FontSystem* self = const_cast<FontSystem*>(this);
+    PageCacheEntry& entry = self->page_cache_[ml.id];
+    const uint64_t key = layout_key(ml);
+    if (entry.key != key) {
+        entry.page = oa::render::layout_page(
+            ml, metrics_fn, text_->layout_config(), self);
+        entry.key = key;
+        // Bounded: layers are few; a runaway (scene churn) resets instead of
+        // growing without limit.
+        if (self->page_cache_.size() > 128) self->page_cache_.clear();
+    }
+    return entry.page;
+}
+
+size_t FontSystem::record_text_layer(oa::render::RenderList* list,
+                                     const oa::render::MessageLayer& ml,
+                                     const oa::render::Affine2& world,
+                                     double opacity)
+{
+    if (!list || !backend_) return 0;
+    if (!default_face && font_faces.empty()) {
+        if (!face_for(ml.font))
+            return 0;
+    }
+    const oa::render::LaidPage& page = cached_page(ml);
+    if (page.glyphs.empty()) {
+        return 0;
+    }
+    size_t drawn = 0;
+    // Glyph positions are node-local, then transformed by the node world.
+    const double line_h = page.line_height > 0 ? page.line_height : 40.0;
+    // Line content top = box top + spacetop; the ruby band stays above it.
+    const double line_content_top = ml.top + ml.font.spacetop();
+    const bool plain = world.is_plain_translation();
+    auto map = [&](double lx, double ly, double* wx, double* wy) {
+        if (plain) {
+            *wx = lx + world.e;
+            *wy = ly + world.f;
+        } else {
+            world.transform_point(lx, ly, wx, wy);
+        }
+    };
+    // 一个图集字形 → 世界空间四边形（颜色与透明度烘进顶点色）。
+    auto emit_glyph = [&](const CachedGlyph& cg, double lx, double ly,
+                          const oa::render::Rgba& col, double alpha) {
+        if (!cg.atlas || cg.w <= 0 || cg.h <= 0) return;
+        const int am = int(alpha * opacity + 0.5);
+        const int amc = am < 0 ? 0 : am > 255 ? 255 : am;
+        if (amc <= 0) return;
+        const oa::render::RgbaF vc{col.r / 255.0f, col.g / 255.0f,
+                                   col.b / 255.0f, float(amc) / 255.0f};
+        double x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0;
+        map(lx, ly, &x0, &y0);
+        map(lx + cg.w, ly, &x1, &y1);
+        map(lx + cg.w, ly + cg.h, &x2, &y2);
+        map(lx, ly + cg.h, &x3, &y3);
+        oa::render::Vertex v0, v1, v2, v3;
+        v0.pos = {float(x0), float(y0)};
+        v1.pos = {float(x1), float(y1)};
+        v2.pos = {float(x2), float(y2)};
+        v3.pos = {float(x3), float(y3)};
+        v0.uv = {cg.u0, cg.v0};
+        v1.uv = {cg.u1, cg.v0};
+        v2.uv = {cg.u1, cg.v1};
+        v3.uv = {cg.u0, cg.v1};
+        v0.color = v1.color = v2.color = v3.color = vc;
+        list->draw_quad(cg.atlas, v0, v1, v2, v3);
+    };
+    // 字形只带"页内下标"，字体在**当前页**上解析 —— 排版缓存可以跨帧、
+    // 跨读档复用，而页会重建；存指针必然悬垂。
+    auto font_of = [&](const oa::render::LaidGlyph& g) -> const oa::render::FontDesc* {
+        return g.unit < ml.page.size() ? &ml.page[g.unit].font : nullptr;
+    };
+    for (const oa::render::LaidGlyph& g : page.glyphs) {
+        const oa::render::FontDesc* gf = font_of(g);
+        if (g.newline || !gf) continue;
+        // Only revealed glyphs draw.
+        if (g.order >= ml.shown) continue;
+        const double gsize = gf->size();
+        // 栅格/落点按比例语义（ppem=round(size·upem/H)，见 measure_glyph）。
+        const GlyphMeasure gm = measure_glyph(*gf, g.cp);
+        const CachedGlyph cg = glyph_slot(face_for(*gf), gsize, g.cp);
+        if (!cg.atlas) continue;
+        // x = layout x + left bearing; y = content top + ascent − bitmap top.
+        const double lx = ml.left + g.x + double(cg.bitmap_left);
+        const double ly = line_content_top + double(g.line) * line_h +
+            gm.ascent - double(cg.bitmap_top);
+        const oa::render::Rgba col = text_color(*gf);
+        oa::render::Rgba shadow{ 0, 0, 0, 0 };
+        oa::render::Rgba outline{ 0, 0, 0, 0 };
+        style_colors(*gf, &shadow, &outline);
+        // Two generations coexist: style words (FPM) or numeric outline/shadow
+        // keys (iMel). Numeric outline needs an explicit parseable colour.
+        const bool style_outline = style_word_on(*gf, "outline");
+        const bool style_shadow = style_word_on(*gf, "shadow");
+        double ow_key = 0, sd_key = 0;
+        const bool num_outline_key = numeric_edge_amount(*gf, "outline", &ow_key);
+        bool num_outline = num_outline_key;
+        if (num_outline) {
+            const std::string* oc = gf->get("outlinecolor");
+            if (!oc || !parse_rgb(*oc)) num_outline = false;
+        }
+        const bool num_shadow = numeric_edge_amount(*gf, "shadow", &sd_key);
+        const bool has_shadow = style_shadow || num_shadow;
+        const bool has_outline = style_outline || num_outline;
+        // Stroke width: numeric value, else 1px (style path).
+        const double os = ow_key >= 1.0 ? ow_key : 1.0;
+        // Shadow/stroke/fill offsets are applied in local space.
+        auto emit_pass = [&](double offx, double offy, const oa::render::Rgba& pc, double pa) {
+            emit_glyph(cg, lx + offx, ly + offy, pc, pa);
+        };
+        if (has_shadow) {
+            // Numeric key = offset px; style path keeps 2px.
+            const double sd = num_shadow ? sd_key : 2.0;
+            emit_pass(sd, sd, shadow, 96);
+        }
+        if (has_outline) {
+            // Continuous stroke bitmap.
+            const CachedGlyph eg = edge_slot(face_for(*gf), gsize, g.cp, os);
+            if (eg.atlas) {
+                // Same origin grid as the fill → same landing formula.
+                const double ex = ml.left + g.x + double(eg.bitmap_left);
+                const double ey = line_content_top + double(g.line) * line_h +
+                    gm.ascent - double(eg.bitmap_top);
+                emit_glyph(eg, ex, ey, outline, 255);
+            }
+        }
+        emit_pass(0, 0, col, 255);
+        ++drawn;
+    }
+    // Ruby: centered above the base run; per-glyph x from ruby_positions.
+    // 仅存不读；FPM rubyface≡主字体，差异面为 0）。
+    double ruby_top_offset = 0;
+    {
+        const double ruby_height = std::max(0.0, ml.font.rubysize());
+        ruby_top_offset = -(ruby_height + ml.font.spacemiddle());
+    }
+    double ruby_kerning = 0;
+    if (const std::string* v = ml.font.get("rubykerning")) {
+        double d = 0;
+        char* end = nullptr;
+        d = std::strtod(v->c_str(), &end);
+        if (end != v->c_str() + v->size() || !std::isfinite(d)) d = 0.0;
+        ruby_kerning = d;
+    }
+    const oa::render::Rgba col = text_color(ml.font);
+    for (const oa::render::LaidRuby& rb : page.rubies) {
+        if (rb.text.empty()) continue;
+        double rsize = rb.size > 0 ? rb.size : 20.0;
+        FT_Face rface = default_face ? default_face : load_font_face(kDefaultFace);
+        if (!rface) continue;
+        std::vector<uint32_t> cps;
+        for (size_t i2 = 0; i2 < rb.text.size();) cps.push_back(utf8_next(rb.text, i2));
+        if (cps.empty()) continue;
+        // 注音度量（同一主面 + rubysize 比例语义）
+        FontDesc rfd;
+        rfd.raw["size"] = std::to_string(rsize);
+        std::vector<GlyphMeasure> measures;
+        measures.reserve(cps.size());
+        double total = 0;
+        for (const uint32_t rcp : cps) {
+            measures.push_back(measure_glyph(rfd, rcp));
+            total += measures.back().advance;
+        }
+        total += ruby_kerning * (double)(cps.size() - 1);
+        double x_cursor = ml.left + rb.x + (rb.width - total) * 0.5;
+        const double ruby_line_top =
+            line_content_top + ruby_top_offset + double(rb.line) * line_h;
+        for (size_t k = 0; k < cps.size(); ++k) {
+            const uint32_t rcp = cps[k];
+            const GlyphMeasure& gm = measures[k];
+            const CachedGlyph cg = glyph_slot(rface, rsize, rcp);
+            if (!cg.atlas) {
+                x_cursor += gm.advance + ruby_kerning;
+                continue;
+            }
+            const double lx = x_cursor + double(cg.bitmap_left);
+            const double ly = ruby_line_top + (gm.ascent - double(cg.bitmap_top));
+            emit_glyph(cg, lx, ly, col, 255);
+            x_cursor += gm.advance + ruby_kerning;
+            ++drawn;
+        }
+    }
+    return drawn;
+}
+
+FontSystem::TextExtents FontSystem::measure_text_extents(const oa::render::MessageLayer& ml) const
+{
+    TextExtents ext;
+    if (!const_cast<FontSystem*>(this)->face_for(ml.font)) return ext;
+    const oa::render::LaidPage& page = cached_page(ml);
+    if (page.glyphs.empty()) return ext;
+    uint32_t max_line = 0;
+    for (const auto& g : page.glyphs) {
+        if (g.newline) continue;
+        if (g.line > max_line) max_line = g.line;
+    }
+    double max_w = 0;
+    double last_w = 0;
+    for (const auto& g : page.glyphs) {
+        if (g.newline) continue;
+        // 右端按笔端（x+advance）计（active_layer_text_metrics，
+        // 用 advance_x；换行符 advance=0 不影响）。
+        const double right = g.x + g.advance;
+        if (right > max_w) max_w = right;
+        if (g.line == max_line) {
+            const double r2 = g.x + g.advance;
+            if (r2 > last_w) last_w = r2;
+        }
+    }
+    ext.width = max_w;
+    ext.height = (max_line + 1) * page.line_height;
+    ext.line_width = last_w;
+    return ext;
+}
+
+std::optional<std::pair<double, double>> FontSystem::wait_icon_anchor_local(
+    const oa::render::MessageLayer& ml) const
+{
+    if (!const_cast<FontSystem*>(this)->face_for(ml.font)) return std::nullopt;
+    const oa::render::LaidPage& page = cached_page(ml);
+    if (page.glyphs.empty()) return std::nullopt;
+    const double line_h = page.line_height > 0 ? page.line_height : 40.0;
+    // 折行宽与 layout_page 取值同序（字体表文本宽 → 绑定框宽 → 舞台兜底）。
+    double wrap_width = ml.width;
+    if (!(wrap_width > 0.0)) wrap_width = ml.box_width;
+    if (!(wrap_width > 0.0) && text_) {
+        const oa::render::LayoutConfig& cfg = text_->layout_config();
+        if (cfg.stage_width > 0.0)
+            wrap_width = cfg.stage_width - std::max(0.0, ml.left);
+    }
+    // 光标落点 = 最后一行（最后一块）的末尾：末字形 x+advance（对齐后
+    // 的 g.x 已含行对齐偏移）。页末是换行（空末行）或行尾已越出文本区
+    // 时，图标落到下一行行首。
+    const oa::render::LaidGlyph& tail = page.glyphs.back();
+    double x = 0;
+    uint32_t line = tail.line;
+    if (tail.newline) {
+        line = tail.line + 1;
+    } else {
+        x = tail.x + tail.advance;
+        if (wrap_width > 0.0 && wrap_width < 1.0e17 && x > wrap_width) {
+            ++line;
+            x = 0;
+        }
+    }
+    return std::make_pair(ml.left + x,
+                          ml.top + ml.font.spacetop() + double(line) * line_h);
+}
+
+}

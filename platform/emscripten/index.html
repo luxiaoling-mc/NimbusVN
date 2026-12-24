@@ -1,0 +1,2499 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>NimbusVN · WebAssembly 统一启动器</title>
+    <style>
+        :root {
+            --bg: #0b0e18;
+            --bg2: #11172a;
+            --panel: #141a2c;
+            --panel2: #1a2238;
+            --panel3: #202a45;
+            --line: #2a3452;
+            --text: #e7eaf3;
+            --muted: #8f98b4;
+            --muted2: #67708c;
+            --accent: #3b82f6;
+            --accent2: #e94560;
+            --ok: #34d399;
+            --warn: #fbbf24;
+            --danger: #f87171;
+            --radius: 12px;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body {
+            height: 100%;
+            background: radial-gradient(circle at 20% 0%, #16213e 0%, var(--bg) 46%, #080b13 100%);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+            overflow: hidden;
+        }
+        button, input, select, textarea { font: inherit; color: inherit; }
+        button { cursor: pointer; }
+        .hidden { display: none !important; }
+        code {
+            background: #1c243b;
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-size: 0.9em;
+            color: #a9bde0;
+        }
+        a { color: #93c5fd; }
+
+        /* ---- canvas / engine video overlay ---- */
+        canvas {
+            display: block;
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: contain;
+            image-rendering: auto;
+            z-index: 100;
+            outline: none;
+            background: #000;
+        }
+        #wasm-video-wrap {
+            position: fixed;
+            inset: 0;
+            z-index: 999;
+            visibility: hidden;
+            opacity: 0;
+            pointer-events: none;
+        }
+        #wasm-video {
+            width: 100%;
+            height: 100%;
+            background: #000;
+            object-fit: cover;
+            pointer-events: none;
+        }
+
+        /* ---- launcher shell ---- */
+        #launcher {
+            position: fixed;
+            inset: 0;
+            z-index: 1200;
+            overflow-y: auto;
+            background:
+                radial-gradient(900px 420px at 8% -10%, rgba(59, 130, 246, 0.18), transparent 60%),
+                radial-gradient(700px 400px at 100% 0%, rgba(233, 69, 96, 0.12), transparent 60%),
+                var(--bg);
+        }
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+            padding: 18px 28px;
+            border-bottom: 1px solid rgba(42, 52, 82, 0.75);
+            background: rgba(11, 14, 24, 0.82);
+            backdrop-filter: blur(12px);
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+        .brand { display: flex; align-items: center; gap: 12px; }
+        .brand-mark {
+            width: 40px; height: 40px; border-radius: 12px;
+            display: grid; place-items: center;
+            font-weight: 800; font-size: 21px; color: #fff;
+            background: linear-gradient(135deg, var(--accent), #8b5cf6 55%, var(--accent2));
+            box-shadow: 0 6px 24px rgba(59, 130, 246, 0.35);
+        }
+        .brand h1 { font-size: 18px; letter-spacing: 0.4px; }
+        .brand p { font-size: 11px; color: var(--muted); margin-top: 2px; }
+        .tabs { display: flex; gap: 6px; background: var(--panel); padding: 4px; border: 1px solid var(--line); border-radius: 10px; }
+        .tab-btn {
+            border: none; background: transparent; color: var(--muted);
+            padding: 7px 16px; border-radius: 7px; font-size: 13px;
+            transition: background 0.15s ease, color 0.15s ease;
+        }
+        .tab-btn:hover { color: var(--text); }
+        .tab-btn.active { background: var(--panel3); color: #fff; box-shadow: inset 0 0 0 1px rgba(147, 197, 253, 0.2); }
+        .main { max-width: 1200px; margin: 0 auto; padding: 24px 28px 60px; }
+        .tab-panel { animation: fadeIn 0.18s ease; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+        .banner {
+            margin: 0 auto 16px;
+            max-width: 1200px;
+            padding: 10px 14px;
+            border: 1px solid rgba(251, 191, 36, 0.35);
+            background: rgba(251, 191, 36, 0.08);
+            border-radius: 10px;
+            color: #fcd34d;
+            font-size: 12px;
+            line-height: 1.6;
+        }
+        .banner.error { border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.08); color: #fca5a5; }
+        .panel-head {
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+        }
+        .section-title { font-size: 16px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+        .count { font-size: 11px; color: var(--muted); font-weight: 400; }
+        .import-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+        .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+        #search-input {
+            flex: 1 1 240px; min-width: 180px;
+            padding: 9px 12px;
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: 9px;
+            outline: none;
+            font-size: 13px;
+        }
+        #search-input:focus { border-color: rgba(59, 130, 246, 0.7); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12); }
+        .chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+        .chip {
+            border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+            padding: 4px 10px; border-radius: 999px; font-size: 11px;
+        }
+        .chip:hover { color: var(--text); border-color: #3b4a75; }
+        .chip.active { background: rgba(59, 130, 246, 0.18); border-color: rgba(59, 130, 246, 0.55); color: #bfdbfe; }
+
+        .btn {
+            border: 1px solid var(--line);
+            background: var(--panel2);
+            color: var(--text);
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            line-height: 1.2;
+            transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
+            white-space: nowrap;
+        }
+        .btn:hover { background: var(--panel3); border-color: #3b4a75; }
+        .btn:active { transform: translateY(1px); }
+        .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+        .btn.primary:hover { background: #2f74e6; border-color: #2f74e6; }
+        .btn.subtle { background: var(--panel); }
+        .btn.danger { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
+        .btn.danger:hover { background: rgba(239, 68, 68, 0.2); }
+        .btn.danger-soft { background: rgba(239, 68, 68, 0.07); border-color: rgba(239, 68, 68, 0.25); color: #fca5a5; }
+        .btn.small { padding: 5px 10px; font-size: 11.5px; }
+
+        .empty {
+            margin-top: 10px;
+            padding: 42px 24px;
+            border: 1px dashed #2f3b5d;
+            border-radius: var(--radius);
+            background: rgba(20, 26, 44, 0.55);
+            text-align: center;
+            color: var(--muted);
+            font-size: 13px;
+            line-height: 2;
+        }
+        .empty strong { color: var(--text); font-weight: 600; }
+        .empty.compact { padding: 26px 20px; }
+
+        .game-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+            gap: 14px;
+        }
+        .game-card {
+            position: relative;
+            display: flex; flex-direction: column; gap: 8px;
+            padding: 14px;
+            background: linear-gradient(160deg, rgba(27, 35, 58, 0.95), rgba(18, 24, 41, 0.95));
+            border: 1px solid var(--line);
+            border-radius: var(--radius);
+            transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+            min-height: 138px;
+        }
+        .game-card:hover { border-color: #3f5389; transform: translateY(-1px); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.25); }
+        .game-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+        .game-title { font-size: 15px; font-weight: 600; line-height: 1.35; word-break: break-word; }
+        .badge {
+            display: inline-flex; align-items: center;
+            padding: 2px 8px; border-radius: 6px;
+            font-size: 10.5px; font-weight: 600; letter-spacing: 0.3px;
+            border: 1px solid transparent; white-space: nowrap;
+        }
+        .badge.krkr { color: #93c5fd; background: rgba(59, 130, 246, 0.15); border-color: rgba(59, 130, 246, 0.3); }
+        .badge.artemis { color: #6ee7b7; background: rgba(16, 185, 129, 0.13); border-color: rgba(16, 185, 129, 0.28); }
+        .badge.onscripter { color: #fcd34d; background: rgba(245, 158, 11, 0.13); border-color: rgba(245, 158, 11, 0.28); }
+        .badge.unknown { color: #c4b5fd; background: rgba(139, 92, 246, 0.13); border-color: rgba(139, 92, 246, 0.28); }
+        .game-meta { font-size: 11.5px; color: var(--muted); line-height: 1.55; word-break: break-word; }
+        .game-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+        .tag {
+            font-size: 10px; color: #b6c2df; background: #1b2540;
+            border: 1px solid #2b3859; border-radius: 5px; padding: 1px 6px;
+        }
+        .game-sub { font-size: 10.5px; color: var(--muted2); margin-top: auto; }
+        .game-actions { display: flex; gap: 7px; margin-top: 4px; }
+        .game-actions .btn { flex: 1; text-align: center; padding: 7px 8px; font-size: 12px; }
+
+        .history-list { display: flex; flex-direction: column; gap: 9px; }
+        .history-row {
+            display: flex; align-items: center; gap: 12px;
+            padding: 12px 14px;
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: 10px;
+        }
+        .history-info { flex: 1; min-width: 0; }
+        .history-name { font-size: 13.5px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .history-meta { font-size: 11px; color: var(--muted); margin-top: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .history-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+        .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+        .card {
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: var(--radius);
+            padding: 16px;
+        }
+        .card h3 { font-size: 13.5px; margin-bottom: 12px; color: #dbe3f7; }
+        .hint { font-size: 11.5px; color: var(--muted); line-height: 1.75; }
+        .switch-row { display: flex; align-items: center; gap: 9px; font-size: 13px; margin-bottom: 10px; cursor: pointer; }
+        .switch-row input { accent-color: var(--accent); width: 15px; height: 15px; }
+        .settings-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+
+        /* ---- overlays / modals ---- */
+        .overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 2500;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 18px;
+            background: rgba(4, 7, 14, 0.8);
+            backdrop-filter: blur(8px);
+            overflow-y: auto;
+        }
+        .modal-card {
+            width: min(460px, 100%);
+            background: linear-gradient(165deg, #182036, #111728);
+            border: 1px solid #2f3b5d;
+            border-radius: 16px;
+            padding: 22px;
+            box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+        }
+        .modal-card.wide { width: min(640px, 100%); }
+        .modal-card h2 { font-size: 17px; margin-bottom: 10px; }
+        .modal-card p { font-size: 13px; color: var(--muted); line-height: 1.7; word-break: break-word; white-space: pre-wrap; }
+        .progress {
+            width: 100%;
+            height: 5px;
+            background: #1b2338;
+            border-radius: 3px;
+            overflow: hidden;
+            margin: 16px 0 12px;
+        }
+        .progress-fill {
+            width: 0%;
+            height: 100%;
+            background: linear-gradient(90deg, var(--accent), #8b5cf6, var(--accent2));
+            transition: width 0.25s ease;
+        }
+        .status { font-size: 12px; color: var(--muted); min-height: 18px; line-height: 1.6; word-break: break-word; }
+        .modal-actions { display: flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 18px; }
+        .modal-actions .spacer { flex: 1; }
+
+        #loading {
+            position: fixed;
+            inset: 0;
+            z-index: 2000;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            background: linear-gradient(135deg, #0b0e18 0%, #141b33 50%, #101a31 100%);
+            padding: 20px;
+        }
+        #loading .logo {
+            font-size: 2.3em;
+            font-weight: 800;
+            letter-spacing: 1.5px;
+            background: linear-gradient(90deg, #60a5fa, #a78bfa, var(--accent2));
+            -webkit-background-clip: text;
+            background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        #loading .subtitle { color: var(--muted); margin: 6px 0 24px; font-size: 12.5px; text-align: center; max-width: 90vw; }
+        #loading .progress { width: min(340px, 82vw); }
+        #loading .status { max-width: min(520px, 86vw); text-align: center; }
+        .spinner {
+            width: 22px; height: 22px; margin-top: 18px;
+            border: 3px solid #2b3552;
+            border-top-color: var(--accent2);
+            border-radius: 50%;
+            animation: spin 0.85s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        .detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+        .detail-head h2 { margin: 0; }
+        .icon-btn {
+            border: none; background: transparent; color: var(--muted);
+            font-size: 16px; width: 30px; height: 30px; border-radius: 8px;
+        }
+        .icon-btn:hover { background: var(--panel3); color: #fff; }
+        .detail-body { display: flex; flex-direction: column; gap: 11px; max-height: min(62vh, 560px); overflow-y: auto; padding-right: 3px; }
+        .field { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--muted); }
+        .field input, .field select, .field textarea {
+            width: 100%;
+            padding: 8px 10px;
+            background: #101628;
+            border: 1px solid #2c3858;
+            border-radius: 8px;
+            color: var(--text);
+            font-size: 12.5px;
+            outline: none;
+        }
+        .field input:focus, .field select:focus, .field textarea:focus { border-color: rgba(59, 130, 246, 0.65); }
+        .field textarea { resize: vertical; min-height: 54px; }
+        .field input:disabled { opacity: 0.45; }
+        .detail-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); padding: 2px 0; }
+        .detail-save {
+            font-size: 11.5px; color: var(--muted); line-height: 1.6;
+            padding: 8px 10px; background: #101628; border: 1px solid #263150; border-radius: 8px;
+            word-break: break-all;
+        }
+        .detail-options { display: flex; flex-direction: column; gap: 10px; }
+
+        /* ---- runtime controls / log ---- */
+        .runtime-controls {
+            position: fixed;
+            right: 10px;
+            bottom: 10px;
+            z-index: 3002;
+            display: flex;
+            gap: 6px;
+        }
+        .runtime-controls button {
+            border: 1px solid rgba(148, 163, 184, 0.32);
+            background: rgba(8, 12, 22, 0.72);
+            color: #d6dced;
+            padding: 5px 10px;
+            border-radius: 7px;
+            font-size: 11px;
+            backdrop-filter: blur(5px);
+        }
+        .runtime-controls button:hover { background: rgba(30, 41, 66, 0.9); color: #fff; }
+        .log-panel {
+            position: fixed;
+            right: 8px;
+            bottom: 42px;
+            width: min(540px, 94vw);
+            height: min(320px, 48vh);
+            z-index: 3000;
+            display: flex;
+            flex-direction: column;
+            background: rgba(7, 10, 18, 0.93);
+            border: 1px solid #2b3654;
+            border-radius: 9px;
+            overflow: hidden;
+            box-shadow: 0 16px 44px rgba(0, 0, 0, 0.45);
+        }
+        .log-head {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            padding: 6px 8px;
+            background: rgba(19, 26, 44, 0.95);
+            border-bottom: 1px solid #27324f;
+            font-size: 11px; color: var(--muted);
+            flex-wrap: wrap;
+        }
+        .log-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+        .log-actions button {
+            border: 1px solid #303d61; background: #18223a; color: #cbd5e1;
+            border-radius: 5px; padding: 2px 7px; font-size: 10px;
+        }
+        .log-actions button:hover { background: #24304f; color: #fff; }
+        .log-entries {
+            flex: 1;
+            overflow-y: auto;
+            padding: 6px 8px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 11px;
+            line-height: 1.55;
+            color: #9fe6ad;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        .log-line.err { color: #ff8a9b; }
+        .log-line.warn { color: #fcd34d; }
+        .log-line.sys { color: #93c5fd; }
+
+        #toast-container {
+            position: fixed;
+            left: 50%;
+            bottom: 24px;
+            transform: translateX(-50%);
+            z-index: 5000;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 7px;
+            pointer-events: none;
+            width: min(92vw, 540px);
+        }
+        .toast {
+            background: rgba(20, 28, 48, 0.96);
+            border: 1px solid #35446d;
+            color: #e7eaf3;
+            border-radius: 9px;
+            padding: 8px 14px;
+            font-size: 12px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+            animation: toastIn 0.18s ease;
+            text-align: center;
+            word-break: break-word;
+        }
+        .toast.error { border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
+        @keyframes toastIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+
+        .drag-over #tab-library .main, .drag-over .main { outline: 2px dashed rgba(59, 130, 246, 0.55); outline-offset: -10px; border-radius: 14px; }
+
+        @media (max-width: 640px) {
+            .topbar { padding: 12px 14px; }
+            .brand p { display: none; }
+            .main { padding: 16px 14px 70px; }
+            .tabs { width: 100%; justify-content: space-between; }
+            .tab-btn { flex: 1; padding: 8px 8px; }
+            .game-grid { grid-template-columns: 1fr; }
+            .history-row { flex-wrap: wrap; }
+            .history-actions { width: 100%; justify-content: flex-end; }
+            .modal-card { padding: 16px; }
+            .runtime-controls { right: 6px; bottom: 6px; }
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+    <div id="wasm-video-wrap"><video id="wasm-video" muted playsinline preload="auto" disableRemotePlayback></video></div>
+
+    <div id="launcher">
+        <header class="topbar">
+            <div class="brand">
+                <div class="brand-mark">N</div>
+                <div>
+                    <h1>NimbusVN</h1>
+                    <p>WebAssembly 统一启动器</p>
+                </div>
+            </div>
+            <nav class="tabs" role="tablist">
+                <button class="tab-btn active" data-tab="library" role="tab">游戏库</button>
+                <button class="tab-btn" data-tab="history" role="tab">历史</button>
+                <button class="tab-btn" data-tab="settings" role="tab">设置</button>
+            </nav>
+        </header>
+
+        <main class="main">
+            <div id="env-warning" class="banner error hidden"></div>
+            <div id="storage-warning" class="banner hidden"></div>
+
+            <section id="tab-library" class="tab-panel">
+                <div class="panel-head">
+                    <div class="section-title">游戏库 <span id="library-count" class="count"></span></div>
+                    <div class="import-actions">
+                        <button id="btn-import-files" class="btn subtle">导入文件</button>
+                        <button id="btn-import-dir" class="btn subtle">导入目录</button>
+                        <button id="btn-import-zip" class="btn subtle">导入 ZIP</button>
+                    </div>
+                </div>
+                <div class="toolbar">
+                    <input id="search-input" type="search" placeholder="搜索游戏名、标签或内核…" autocomplete="off">
+                    <div id="tag-chips" class="chips"></div>
+                </div>
+                <div id="library-empty" class="empty">
+                    <strong>还没有游戏</strong><br>
+                    点击上方“导入文件 / 导入目录 / 导入 ZIP”或把游戏文件拖到页面里。<br>
+                    启动器会自动识别 XP3（krkr）、PFS（artemis）、ONS（onscripter），<br>
+                    每款游戏的存档保存在浏览器 IndexedDB 的独立目录中。
+                </div>
+                <div id="game-grid" class="game-grid"></div>
+            </section>
+
+            <section id="tab-history" class="tab-panel hidden">
+                <div class="panel-head">
+                    <div class="section-title">历史 <span id="history-count" class="count"></span></div>
+                    <button id="btn-clear-history-top" class="btn subtle">清空历史</button>
+                </div>
+                <div id="history-empty" class="empty hidden">暂无游戏历史记录。</div>
+                <div id="history-list" class="history-list"></div>
+            </section>
+
+            <section id="tab-settings" class="tab-panel hidden">
+                <div class="panel-head">
+                    <div class="section-title">设置</div>
+                </div>
+                <div id="settings-content" class="settings-grid"></div>
+            </section>
+        </main>
+    </div>
+
+    <input id="file-input" type="file" multiple hidden>
+    <input id="dir-input" type="file" webkitdirectory directory multiple hidden>
+    <input id="zip-input" type="file" accept=".zip,application/zip" hidden>
+
+    <div id="import-overlay" class="overlay hidden">
+        <div class="modal-card">
+            <h2 id="import-title">正在导入…</h2>
+            <div class="progress"><div id="import-bar" class="progress-fill"></div></div>
+            <div id="import-status" class="status"></div>
+            <p class="hint" style="margin-top:12px">导入的数据保存在当前浏览器的 IndexedDB 中，刷新页面不会丢失。</p>
+        </div>
+    </div>
+
+    <div id="detail-overlay" class="overlay hidden">
+        <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+            <div class="detail-head">
+                <h2 id="detail-title">游戏详情</h2>
+                <button id="btn-detail-close" class="icon-btn" title="关闭">✕</button>
+            </div>
+            <div class="detail-body">
+                <label class="field">名称
+                    <input id="detail-name" type="text" maxlength="120">
+                </label>
+                <div class="detail-line">
+                    <span>自动识别内核</span>
+                    <span id="detail-auto-engine" class="badge unknown">未识别</span>
+                </div>
+                <label class="field">内核覆盖
+                    <select id="detail-engine">
+                        <option value="">自动（使用识别结果）</option>
+                        <option value="krkr">XP3 · krkr</option>
+                        <option value="artemis">PFS · artemis</option>
+                        <option value="onscripter">ONS · onscripter</option>
+                    </select>
+                </label>
+                <label class="field">启动文件（相对游戏目录，可留空）
+                    <input id="detail-startup" type="text" placeholder="例如 data.xp3 / root.pfs">
+                </label>
+                <label class="field">额外启动参数（空格分隔，支持引号）
+                    <input id="detail-args" type="text" placeholder="可选，例如 -debug 或 --ons-encoding gbk">
+                </label>
+                <label class="field">标签（逗号分隔）
+                    <input id="detail-tags" type="text" placeholder="可选，例如 汉化, 剧情">
+                </label>
+                <div id="detail-krkr-options" class="detail-options">
+                    <label class="field">渲染后端（krkr）
+                        <select id="detail-backend">
+                            <option value="auto">自动（默认软件渲染）</option>
+                            <option value="software">软件渲染</option>
+                            <option value="opengl">OpenGL / WebGL</option>
+                        </select>
+                    </label>
+                </div>
+                <div id="detail-oa-options" class="detail-options">
+                    <label class="field">项目平台（artemis · system.ini 段）
+                        <select id="detail-platform">
+                            <option value="wasm">wasm（默认）</option>
+                            <option value="android">android</option>
+                            <option value="windows">windows</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="detail-save">存档目录：<code id="detail-save-path"></code></div>
+            </div>
+            <div class="modal-actions">
+                <button id="btn-detail-delete" class="btn danger">删除游戏</button>
+                <div class="spacer"></div>
+                <button id="btn-detail-save" class="btn">保存</button>
+                <button id="btn-detail-launch" class="btn primary">保存并启动</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="loading" class="loading hidden">
+        <div class="logo" id="loading-logo">NimbusVN</div>
+        <div class="subtitle" id="loading-subtitle">WebAssembly</div>
+        <div class="progress"><div id="loading-bar" class="progress-fill"></div></div>
+        <div id="loading-status" class="status">准备中…</div>
+        <div class="spinner"></div>
+    </div>
+
+    <div id="error-overlay" class="overlay hidden">
+        <div class="modal-card">
+            <h2>启动失败</h2>
+            <p id="error-message"></p>
+            <div class="modal-actions">
+                <button id="btn-error-home" class="btn">返回启动器</button>
+                <button id="btn-error-reload" class="btn primary">重新加载</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="runtime-controls" class="runtime-controls hidden">
+        <button id="btn-runtime-home">← 启动器</button>
+        <button id="btn-runtime-log">日志</button>
+    </div>
+
+    <div id="log-panel" class="log-panel hidden">
+        <div class="log-head">
+            <span>引擎日志</span>
+            <div class="log-actions">
+                <button id="btn-export-save">导出存档</button>
+                <button id="btn-import-save">导入存档</button>
+                <button id="btn-clear-log">清空</button>
+                <button id="btn-close-log">关闭</button>
+                <input id="save-input" type="file" accept=".zip,application/zip" hidden>
+            </div>
+        </div>
+        <div id="log-entries" class="log-entries"></div>
+    </div>
+
+    <div id="toast-container"></div>
+
+<script>
+(function () {
+    'use strict';
+
+    // ---------------------------------------------------------------------
+    // Constants / engine table
+    // ---------------------------------------------------------------------
+    var DB_NAME = 'nimbusvn-web-library';
+    var DB_VERSION = 1;
+    var SAVE_MOUNT = '/save';
+    var GAMES_MOUNT = '/games';
+
+    var ENGINES = {
+        krkr: {
+            key: 'krkr', dir: 'krkr', label: 'XP3',
+            name: 'krkr', subtitle: 'Kirikiri SDL3 · XP3/TJS', factory: 'NimbusKrkr'
+        },
+        artemis: {
+            key: 'artemis', dir: 'artemis', label: 'PFS',
+            name: 'artemis', subtitle: 'Artemis · PFS', factory: 'NimbusArtemis'
+        },
+        onscripter: {
+            key: 'onscripter', dir: 'onscripter', label: 'ONS',
+            name: 'onscripter', subtitle: 'ONScripter · NScripter', factory: 'NimbusOns'
+        }
+    };
+    var ENGINE_ORDER = ['krkr', 'artemis', 'onscripter'];
+    var hasSharedArrayBuffer = (typeof SharedArrayBuffer !== 'undefined');
+
+    // ---------------------------------------------------------------------
+    // Small utilities
+    // ---------------------------------------------------------------------
+    function $(sel) { return document.querySelector(sel); }
+    function byId(id) { return document.getElementById(id); }
+    function esc(v) {
+        return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+            return c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;'
+                : c === '"' ? '&quot;' : '&#39;';
+        });
+    }
+    function fmtSize(bytes) {
+        var n = Number(bytes) || 0;
+        if (n < 1024) return n + ' B';
+        var units = ['KB', 'MB', 'GB', 'TB'];
+        var i = -1;
+        do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+        return n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2) + ' ' + units[i];
+    }
+    function fmtTime(ms) {
+        if (!ms) return '';
+        var d = new Date(ms);
+        if (isNaN(d.getTime())) return '';
+        var p = function (n) { return n < 10 ? '0' + n : '' + n; };
+        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+            p(d.getHours()) + ':' + p(d.getMinutes());
+    }
+    function baseName(path) {
+        var s = String(path || '').replace(/\\/g, '/');
+        while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+        var i = s.lastIndexOf('/');
+        return i >= 0 ? s.slice(i + 1) : s;
+    }
+    function cleanRelPath(path) {
+        var s = String(path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+        var parts = s.split('/');
+        var out = [];
+        for (var i = 0; i < parts.length; i++) {
+            var part = parts[i];
+            if (!part || part === '.') continue;
+            if (part === '..') continue;
+            out.push(part.replace(/\0/g, ''));
+        }
+        return out.join('/');
+    }
+    function stripExt(name) {
+        var s = String(name || '');
+        var slash = s.lastIndexOf('/');
+        var dot = s.lastIndexOf('.');
+        if (dot > slash + 1) return s.slice(0, dot);
+        return s;
+    }
+    function safeFileName(name) {
+        return String(name || 'game').trim().replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 80) || 'game';
+    }
+    function newGameId() {
+        try {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+                return window.crypto.randomUUID();
+            }
+        } catch (e) {}
+        return 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    }
+    function tick() { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
+    function toast(message, isError) {
+        var box = byId('toast-container');
+        if (!box) return;
+        var el = document.createElement('div');
+        el.className = 'toast' + (isError ? ' error' : '');
+        el.textContent = String(message || '');
+        box.appendChild(el);
+        setTimeout(function () {
+            el.style.opacity = '0';
+            el.style.transition = 'opacity .25s ease';
+            setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 280);
+        }, isError ? 5200 : 2800);
+    }
+    function normalizeEngine(v) {
+        var s = String(v == null ? '' : v).trim().toLowerCase();
+        if (!s) return '';
+        if (s === 'krkr' || s === 'xp3' || s === 'tjs') return 'krkr';
+        if (s === 'artemis' || s === 'pfs') return 'artemis';
+        if (s === 'ons' || s === 'onscripter' || s === 'nscripter' || s === 'nscript') return 'onscripter';
+        return '';
+    }
+    function engineLabel(engine) {
+        var e = normalizeEngine(engine);
+        return e ? ENGINES[e].label : '?';
+    }
+    function engineSubtitle(engine) {
+        var e = normalizeEngine(engine);
+        return e ? ENGINES[e].subtitle : '';
+    }
+    function resolveEngine(game) {
+        return normalizeEngine(game.engine) || normalizeEngine(game.autoEngine) || 'krkr';
+    }
+    function badgeHtml(engine) {
+        var e = normalizeEngine(engine);
+        if (!e) return '<span class="badge unknown">未识别</span>';
+        return '<span class="badge ' + e + '">' + esc(ENGINES[e].label) + '</span>';
+    }
+    function splitArgs(text) {
+        var args = [];
+        var cur = '';
+        var quote = null;
+        var hasToken = false;
+        var s = String(text || '');
+        for (var i = 0; i < s.length; i++) {
+            var ch = s.charAt(i);
+            if (quote) {
+                if (ch === quote) {
+                    quote = null;
+                } else if (ch === '\\' && i + 1 < s.length &&
+                           (s.charAt(i + 1) === quote || s.charAt(i + 1) === '\\')) {
+                    cur += s.charAt(++i);
+                } else {
+                    cur += ch;
+                }
+            } else if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+                if (hasToken) { args.push(cur); cur = ''; hasToken = false; }
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+                hasToken = true;
+            } else {
+                cur += ch;
+                hasToken = true;
+            }
+        }
+        if (hasToken) args.push(cur);
+        return args;
+    }
+
+    // ---------------------------------------------------------------------
+    // IndexedDB launcher store
+    // ---------------------------------------------------------------------
+    var dbPromise = null;
+
+    function openDB() {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise(function (resolve, reject) {
+            if (typeof indexedDB === 'undefined') {
+                reject(new Error('当前浏览器不支持 IndexedDB'));
+                return;
+            }
+            var req;
+            try {
+                req = indexedDB.open(DB_NAME, DB_VERSION);
+            } catch (e) {
+                reject(e);
+                return;
+            }
+            req.onupgradeneeded = function () {
+                var db = req.result;
+                if (!db.objectStoreNames.contains('games')) {
+                    db.createObjectStore('games', { keyPath: 'id' });
+                }
+                if (!db.objectStoreNames.contains('files')) {
+                    var files = db.createObjectStore('files', { keyPath: ['gameId', 'path'] });
+                    files.createIndex('byGame', 'gameId', { unique: false });
+                }
+                if (!db.objectStoreNames.contains('kv')) {
+                    db.createObjectStore('kv', { keyPath: 'key' });
+                }
+            };
+            req.onsuccess = function () {
+                var db = req.result;
+                db.onversionchange = function () { try { db.close(); } catch (e) {} };
+                resolve(db);
+            };
+            req.onerror = function () {
+                dbPromise = null;
+                reject(req.error || new Error('无法打开 IndexedDB'));
+            };
+        });
+        return dbPromise;
+    }
+    function reqPromise(req) {
+        return new Promise(function (resolve, reject) {
+            req.onsuccess = function () { resolve(req.result); };
+            req.onerror = function () { reject(req.error); };
+        });
+    }
+    function txPromise(tx) {
+        return new Promise(function (resolve, reject) {
+            tx.oncomplete = function () { resolve(); };
+            tx.onerror = function () { reject(tx.error || new Error('IndexedDB 事务失败')); };
+            tx.onabort = function () { reject(tx.error || new Error('IndexedDB 事务中止')); };
+        });
+    }
+    function normalizeGameRecord(g) {
+        g = g || {};
+        return {
+            id: String(g.id || ''),
+            name: String(g.name || '未命名游戏'),
+            autoEngine: normalizeEngine(g.autoEngine),
+            engine: normalizeEngine(g.engine),
+            startup: String(g.startup || ''),
+            args: String(g.args || ''),
+            backend: (g.backend === 'software' || g.backend === 'opengl') ? g.backend : 'auto',
+            platform: (g.platform === 'android' || g.platform === 'windows') ? g.platform : 'wasm',
+            tags: String(g.tags || ''),
+            addedAt: Number(g.addedAt) || 0,
+            lastPlayed: Number(g.lastPlayed) || 0,
+            playCount: Number(g.playCount) || 0,
+            size: Number(g.size) || 0,
+            fileCount: Number(g.fileCount) || 0
+        };
+    }
+    async function loadAllGames() {
+        var db = await openDB();
+        var tx = db.transaction('games', 'readonly');
+        var rows = await reqPromise(tx.objectStore('games').getAll());
+        return (rows || []).map(normalizeGameRecord).filter(function (g) { return !!g.id; });
+    }
+    async function putGame(game) {
+        var db = await openDB();
+        var tx = db.transaction('games', 'readwrite');
+        tx.objectStore('games').put(game);
+        await txPromise(tx);
+    }
+    async function putGames(games) {
+        if (!games.length) return;
+        var db = await openDB();
+        var tx = db.transaction('games', 'readwrite');
+        var store = tx.objectStore('games');
+        for (var i = 0; i < games.length; i++) store.put(games[i]);
+        await txPromise(tx);
+    }
+    async function getGameFiles(gameId) {
+        var db = await openDB();
+        var tx = db.transaction('files', 'readonly');
+        var idx = tx.objectStore('files').index('byGame');
+        var rows = await reqPromise(idx.getAll(IDBKeyRange.only(gameId)));
+        rows = rows || [];
+        rows.sort(function (a, b) { return String(a.path).localeCompare(String(b.path)); });
+        return rows;
+    }
+    async function writeGameFiles(db, gameId, items, onProgress) {
+        var MAX_FILES = 24;
+        var MAX_BYTES = 16 * 1024 * 1024;
+        var tx = null;
+        var store = null;
+        var inBatch = 0;
+        var batchBytes = 0;
+        var done = 0;
+        var doneBytes = 0;
+        var totalBytes = 0;
+        for (var t = 0; t < items.length; t++) totalBytes += items[t].size || 0;
+
+        async function commit() {
+            if (!tx) return;
+            var cur = tx;
+            tx = null;
+            store = null;
+            inBatch = 0;
+            batchBytes = 0;
+            await txPromise(cur);
+            if (onProgress) onProgress(done, items.length, doneBytes, totalBytes);
+            await tick();
+        }
+
+        for (var i = 0; i < items.length; i++) {
+            var it = items[i];
+            if (!tx) {
+                tx = db.transaction('files', 'readwrite');
+                store = tx.objectStore('files');
+            }
+            store.put({ gameId: gameId, path: it.path, data: it.blob, size: it.size });
+            inBatch++;
+            batchBytes += it.size || 0;
+            done++;
+            doneBytes += it.size || 0;
+            if (inBatch >= MAX_FILES || batchBytes >= MAX_BYTES) await commit();
+        }
+        await commit();
+    }
+    async function getKv(key) {
+        var db = await openDB();
+        var tx = db.transaction('kv', 'readonly');
+        var row = await reqPromise(tx.objectStore('kv').get(key));
+        return row ? row.value : null;
+    }
+    async function putKv(key, value) {
+        var db = await openDB();
+        var tx = db.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put({ key: key, value: value });
+        await txPromise(tx);
+    }
+    async function deleteGameStorage(gameId) {
+        var db = await openDB();
+        var tx = db.transaction(['games', 'files'], 'readwrite');
+        tx.objectStore('games').delete(gameId);
+        tx.objectStore('files').delete(IDBKeyRange.bound([gameId, ''], [gameId, '\uffff']));
+        await txPromise(tx);
+        try { await deleteSavesForGame(gameId); } catch (e) { console.warn('[launcher] 删除游戏存档失败', e); }
+    }
+    async function deleteSavesForGame(gameId) {
+        if (typeof indexedDB.databases === 'function') {
+            var dbs = await indexedDB.databases();
+            var found = (dbs || []).some(function (d) { return d.name === SAVE_MOUNT; });
+            if (!found) return;
+        }
+        var db = await new Promise(function (resolve, reject) {
+            var req;
+            try { req = indexedDB.open(SAVE_MOUNT); } catch (e) { reject(e); return; }
+            req.onsuccess = function () { resolve(req.result); };
+            req.onerror = function () { reject(req.error); };
+        });
+        if (!db.objectStoreNames.contains('FILE_DATA')) {
+            try { db.close(); } catch (e) {}
+            return;
+        }
+        var escaped = gameId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        var re = new RegExp('^/save/[^/]+/' + escaped + '(/|$)');
+        var tx = db.transaction('FILE_DATA', 'readwrite');
+        var req = tx.objectStore('FILE_DATA').openCursor();
+        req.onsuccess = function () {
+            var cur = req.result;
+            if (!cur) return;
+            if (re.test(String(cur.key || ''))) cur.delete();
+            cur.continue();
+        };
+        await txPromise(tx);
+        try { db.close(); } catch (e) {}
+    }
+    function deleteDatabase(name) {
+        return new Promise(function (resolve, reject) {
+            var req = indexedDB.deleteDatabase(name);
+            req.onsuccess = function () { resolve(); };
+            req.onerror = function () { reject(req.error); };
+            req.onblocked = function () { reject(new Error('数据库正被其他页面占用，请关闭其他标签页后重试')); };
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // ZIP reader / writer (store + deflate via DecompressionStream)
+    // ---------------------------------------------------------------------
+    async function inflateRaw(bytes) {
+        if (typeof DecompressionStream === 'undefined') {
+            throw new Error('当前浏览器不支持 DecompressionStream，无法解压 ZIP；请先解压后用“导入目录”');
+        }
+        var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    function decodeZipName(bytes, flags) {
+        if (flags & 0x800) return new TextDecoder('utf-8').decode(bytes);
+        try {
+            return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        } catch (e1) {
+            try { return new TextDecoder('gbk').decode(bytes); }
+            catch (e2) { return new TextDecoder().decode(bytes); }
+        }
+    }
+    async function parseZipBuffer(buf) {
+        var len = buf.byteLength;
+        if (len < 22) throw new Error('不是有效的 ZIP 文件');
+        var dv = new DataView(buf);
+        var eocd = -1;
+        var stop = Math.max(0, len - 22 - 65535);
+        for (var i = len - 22; i >= stop; i--) {
+            if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+        }
+        if (eocd < 0) throw new Error('不是有效的 ZIP 文件');
+        var total = dv.getUint16(eocd + 10, true);
+        var cdSize = dv.getUint32(eocd + 12, true);
+        var cdOff = dv.getUint32(eocd + 16, true);
+        if (total === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) {
+            throw new Error('暂不支持 ZIP64 压缩包');
+        }
+        if (cdOff + cdSize > len) throw new Error('ZIP 中央目录损坏');
+        var p = cdOff;
+        var files = [];
+        for (var n = 0; n < total; n++) {
+            if (p + 46 > len || dv.getUint32(p, true) !== 0x02014b50) {
+                throw new Error('ZIP 中央目录损坏');
+            }
+            var flags = dv.getUint16(p + 8, true);
+            var method = dv.getUint16(p + 10, true);
+            var csize = dv.getUint32(p + 20, true);
+            var usize = dv.getUint32(p + 24, true);
+            var nameLen = dv.getUint16(p + 28, true);
+            var extraLen = dv.getUint16(p + 30, true);
+            var commentLen = dv.getUint16(p + 32, true);
+            var localOff = dv.getUint32(p + 42, true);
+            var nameBytes = new Uint8Array(buf, p + 46, nameLen);
+            var name = decodeZipName(nameBytes, flags);
+            p += 46 + nameLen + extraLen + commentLen;
+            if (!name || name.endsWith('/')) continue;
+            if (flags & 1) throw new Error('不支持加密的 ZIP 文件');
+            if (csize === 0xffffffff || usize === 0xffffffff || localOff === 0xffffffff) {
+                throw new Error('暂不支持 ZIP64 压缩包');
+            }
+            if (localOff + 30 > len || dv.getUint32(localOff, true) !== 0x04034b50) {
+                throw new Error('ZIP 文件头损坏: ' + name);
+            }
+            var lNameLen = dv.getUint16(localOff + 26, true);
+            var lExtraLen = dv.getUint16(localOff + 28, true);
+            var dataStart = localOff + 30 + lNameLen + lExtraLen;
+            if (dataStart + csize > len) throw new Error('ZIP 数据越界: ' + name);
+            var comp = new Uint8Array(buf, dataStart, csize);
+            var data;
+            if (method === 0) data = comp;
+            else if (method === 8) data = await inflateRaw(comp);
+            else throw new Error('不支持的 ZIP 压缩方式 (' + method + '): ' + name);
+            files.push({ name: name, data: data });
+        }
+        return files;
+    }
+    var crcTable = null;
+    function crc32(data) {
+        if (!crcTable) {
+            crcTable = new Uint32Array(256);
+            for (var i = 0; i < 256; i++) {
+                var c = i;
+                for (var j = 0; j < 8; j++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+                crcTable[i] = c >>> 0;
+            }
+        }
+        var crc = 0xFFFFFFFF;
+        for (var k = 0; k < data.length; k++) crc = crcTable[(crc ^ data[k]) & 0xFF] ^ (crc >>> 8);
+        return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+    function makeZip(files) {
+        var te = new TextEncoder();
+        var parts = [];
+        var central = [];
+        var offset = 0;
+        for (var i = 0; i < files.length; i++) {
+            var nameBytes = te.encode(files[i].name);
+            var data = files[i].data instanceof Uint8Array ? files[i].data
+                : new Uint8Array(files[i].data);
+            var crc = crc32(data);
+            var local = new Uint8Array(30 + nameBytes.length);
+            var lv = new DataView(local.buffer);
+            lv.setUint32(0, 0x04034b50, true);
+            lv.setUint16(4, 20, true);
+            lv.setUint16(6, 0x0800, true);
+            lv.setUint16(8, 0, true);
+            lv.setUint16(10, 0, true);
+            lv.setUint16(12, 0x21, true);
+            lv.setUint32(14, crc, true);
+            lv.setUint32(18, data.length, true);
+            lv.setUint32(22, data.length, true);
+            lv.setUint16(26, nameBytes.length, true);
+            lv.setUint16(28, 0, true);
+            local.set(nameBytes, 30);
+            parts.push(local, data);
+
+            var cen = new Uint8Array(46 + nameBytes.length);
+            var cv = new DataView(cen.buffer);
+            cv.setUint32(0, 0x02014b50, true);
+            cv.setUint16(4, 20, true);
+            cv.setUint16(6, 20, true);
+            cv.setUint16(8, 0x0800, true);
+            cv.setUint16(10, 0, true);
+            cv.setUint16(12, 0, true);
+            cv.setUint16(14, 0x21, true);
+            cv.setUint32(16, crc, true);
+            cv.setUint32(20, data.length, true);
+            cv.setUint32(24, data.length, true);
+            cv.setUint16(28, nameBytes.length, true);
+            cv.setUint16(30, 0, true);
+            cv.setUint16(32, 0, true);
+            cv.setUint16(34, 0, true);
+            cv.setUint16(36, 0, true);
+            cv.setUint32(38, 0, true);
+            cv.setUint32(42, offset, true);
+            cen.set(nameBytes, 46);
+            central.push(cen);
+            offset += local.length + data.length;
+        }
+        var cdOffset = offset;
+        var cdSize = 0;
+        for (var c = 0; c < central.length; c++) cdSize += central[c].length;
+        var eocd = new Uint8Array(22);
+        var ev = new DataView(eocd.buffer);
+        ev.setUint32(0, 0x06054b50, true);
+        ev.setUint16(4, 0, true);
+        ev.setUint16(6, 0, true);
+        ev.setUint16(8, files.length, true);
+        ev.setUint16(10, files.length, true);
+        ev.setUint32(12, cdSize, true);
+        ev.setUint32(16, cdOffset, true);
+        ev.setUint16(20, 0, true);
+        var all = parts.concat(central, [eocd]);
+        var total = 0;
+        for (var a = 0; a < all.length; a++) total += all[a].length;
+        var out = new Uint8Array(total);
+        var pos = 0;
+        for (var b = 0; b < all.length; b++) { out.set(all[b], pos); pos += all[b].length; }
+        return out;
+    }
+    function downloadBlob(blob, filename) {
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+    }
+
+    // ---------------------------------------------------------------------
+    // Application state + DOM refs
+    // ---------------------------------------------------------------------
+    var state = {
+        games: [],
+        activeTab: 'library',
+        search: '',
+        tagFilter: '',
+        detailId: null,
+        settings: { showLogOnLaunch: false },
+        launching: false,
+        runtimeActive: false,
+        runtimeModule: null,
+        runtimePlan: null,
+        engineRunning: false,
+        saveSyncTimer: null,
+        saveSyncing: false,
+        logOpen: false,
+        returning: false,
+        loaded: false
+    };
+    var dom = {};
+
+    function cacheDom() {
+        dom.launcher = byId('launcher');
+        dom.canvas = byId('canvas');
+        dom.videoWrap = byId('wasm-video-wrap');
+        dom.video = byId('wasm-video');
+        dom.envWarning = byId('env-warning');
+        dom.storageWarning = byId('storage-warning');
+        dom.tabs = document.querySelectorAll('.tab-btn');
+        dom.tabLibrary = byId('tab-library');
+        dom.tabHistory = byId('tab-history');
+        dom.tabSettings = byId('tab-settings');
+        dom.libraryCount = byId('library-count');
+        dom.historyCount = byId('history-count');
+        dom.searchInput = byId('search-input');
+        dom.tagChips = byId('tag-chips');
+        dom.libraryEmpty = byId('library-empty');
+        dom.gameGrid = byId('game-grid');
+        dom.historyEmpty = byId('history-empty');
+        dom.historyList = byId('history-list');
+        dom.settingsContent = byId('settings-content');
+        dom.fileInput = byId('file-input');
+        dom.dirInput = byId('dir-input');
+        dom.zipInput = byId('zip-input');
+        dom.importOverlay = byId('import-overlay');
+        dom.importTitle = byId('import-title');
+        dom.importBar = byId('import-bar');
+        dom.importStatus = byId('import-status');
+        dom.detailOverlay = byId('detail-overlay');
+        dom.detailName = byId('detail-name');
+        dom.detailAutoEngine = byId('detail-auto-engine');
+        dom.detailEngine = byId('detail-engine');
+        dom.detailStartup = byId('detail-startup');
+        dom.detailArgs = byId('detail-args');
+        dom.detailTags = byId('detail-tags');
+        dom.detailBackend = byId('detail-backend');
+        dom.detailPlatform = byId('detail-platform');
+        dom.detailKrkr = byId('detail-krkr-options');
+        dom.detailOa = byId('detail-oa-options');
+        dom.detailSavePath = byId('detail-save-path');
+        dom.loading = byId('loading');
+        dom.loadingLogo = byId('loading-logo');
+        dom.loadingSubtitle = byId('loading-subtitle');
+        dom.loadingBar = byId('loading-bar');
+        dom.loadingStatus = byId('loading-status');
+        dom.errorOverlay = byId('error-overlay');
+        dom.errorMessage = byId('error-message');
+        dom.runtimeControls = byId('runtime-controls');
+        dom.logPanel = byId('log-panel');
+        dom.logEntries = byId('log-entries');
+        dom.saveInput = byId('save-input');
+        dom.toastBox = byId('toast-container');
+    }
+
+    // ---------------------------------------------------------------------
+    // Logging + runtime loading UI
+    // ---------------------------------------------------------------------
+    function appendLog(level, args) {
+        var list = Array.prototype.slice.call(args || []);
+        var text = list.map(function (v) {
+            if (typeof v === 'string') return v;
+            try { return JSON.stringify(v); } catch (e) { return String(v); }
+        }).join(' ');
+        try {
+            if (level === 'err' || level === 'error') console.error(text);
+            else if (level === 'warn') console.warn(text);
+            else console.log(text);
+        } catch (e) {}
+        if (!dom.logEntries) return;
+        var line = document.createElement('div');
+        var cls = (level === 'err' || level === 'error') ? 'err' : (level === 'warn' ? 'warn' : (level === 'sys' ? 'sys' : ''));
+        line.className = 'log-line' + (cls ? ' ' + cls : '');
+        line.textContent = '[' + (level === 'err' ? 'error' : level) + '] ' + text;
+        var atBottom = dom.logEntries.scrollTop + dom.logEntries.clientHeight >= dom.logEntries.scrollHeight - 24;
+        dom.logEntries.appendChild(line);
+        while (dom.logEntries.childElementCount > 3000) dom.logEntries.removeChild(dom.logEntries.firstChild);
+        if (atBottom || !state.engineRunning) dom.logEntries.scrollTop = dom.logEntries.scrollHeight;
+    }
+    function toggleLog(force) {
+        state.logOpen = force === undefined ? !state.logOpen : !!force;
+        if (dom.logPanel) dom.logPanel.classList.toggle('hidden', !state.logOpen);
+        var btn = byId('btn-runtime-log');
+        if (btn) btn.textContent = state.logOpen ? '隐藏日志' : '日志';
+    }
+    function updateLoadingProgress(msg, pct) {
+        if (dom.loadingStatus) dom.loadingStatus.textContent = msg || '';
+        if (dom.loadingBar && typeof pct === 'number') {
+            dom.loadingBar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+        }
+    }
+    function onEngineStatus(text) {
+        if (!text) return;
+        var s = String(text);
+        var m = s.match(/([^(]+)\((\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)\)/);
+        if (m) {
+            var pct = parseFloat(m[2]) / Math.max(parseFloat(m[3]), 1) * 100;
+            updateLoadingProgress(m[1].trim(), 5 + Math.min(pct * 0.85, 85));
+        } else {
+            updateLoadingProgress(s.slice(0, 180), 45);
+        }
+    }
+    function showRuntimeError(message) {
+        var msg = String(message || '未知错误');
+        appendLog('err', [msg]);
+        if (dom.loading) dom.loading.classList.add('hidden');
+        if (dom.errorMessage) dom.errorMessage.textContent = msg;
+        if (dom.errorOverlay) dom.errorOverlay.classList.remove('hidden');
+        state.launching = false;
+    }
+    function showToastError(err) {
+        var msg = err && err.message ? err.message : String(err);
+        console.error(err);
+        toast(msg, true);
+    }
+
+    // ---------------------------------------------------------------------
+    // Import
+    // ---------------------------------------------------------------------
+    function showImportProgress(title) {
+        if (dom.importTitle) dom.importTitle.textContent = title || '正在导入…';
+        if (dom.importBar) dom.importBar.style.width = '0%';
+        if (dom.importStatus) dom.importStatus.textContent = '准备中…';
+        if (dom.importOverlay) dom.importOverlay.classList.remove('hidden');
+    }
+    function updateImportProgress(title, done, total, bytes, totalBytes, currentPath) {
+        if (dom.importTitle && title) dom.importTitle.textContent = title;
+        var pct = totalBytes > 0 ? bytes / totalBytes * 100 : (total > 0 ? done / total * 100 : 0);
+        if (dom.importBar) dom.importBar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+        if (dom.importStatus) {
+            dom.importStatus.textContent = (done || 0) + ' / ' + (total || 0) + ' 个文件，' +
+                fmtSize(bytes || 0) + (totalBytes ? ' / ' + fmtSize(totalBytes) : '') +
+                (currentPath ? ' · ' + currentPath : '');
+        }
+    }
+    function hideImportProgress() {
+        if (dom.importOverlay) dom.importOverlay.classList.add('hidden');
+    }
+    function detectEngine(paths) {
+        var xp3 = false, pfs = false, ons = false;
+        for (var i = 0; i < paths.length; i++) {
+            var b = baseName(paths[i]).toLowerCase();
+            if (b.endsWith('.xp3') || b === 'startup.tjs') xp3 = true;
+            else if (b.endsWith('.pfs') || b === 'system.ini') pfs = true;
+            else if (b === 'nscript.dat' || b === 'nscript.___' || b.endsWith('.nsa') || b.endsWith('.sar')) ons = true;
+        }
+        if (xp3) return 'krkr';
+        if (pfs) return 'artemis';
+        if (ons) return 'onscripter';
+        return '';
+    }
+    async function importEntries(rawEntries, opts) {
+        opts = opts || {};
+        var items = [];
+        for (var i = 0; i < rawEntries.length; i++) {
+            var raw = rawEntries[i];
+            var p = cleanRelPath(raw.path || raw.name || '');
+            if (!p) continue;
+            var blob = raw.blob || raw.file;
+            if (!blob) continue;
+            if (/(^|\/)(__MACOSX)(\/|$)/.test(p)) continue;
+            var bname = baseName(p).toLowerCase();
+            if (bname === '.ds_store' || bname === 'thumbs.db') continue;
+            items.push({ path: p, blob: blob, size: Number(raw.size != null ? raw.size : blob.size) || 0 });
+        }
+        if (!items.length) {
+            toast('没有可导入的文件', true);
+            return null;
+        }
+        var rootName = '';
+        if (opts.stripRoot) {
+            var allNested = items.every(function (it) { return it.path.indexOf('/') >= 0; });
+            var firstSet = {};
+            for (var f = 0; f < items.length; f++) firstSet[items[f].path.split('/')[0]] = true;
+            var firsts = Object.keys(firstSet);
+            if (allNested && firsts.length === 1) {
+                rootName = firsts[0];
+                var prefix = rootName + '/';
+                var stripped = [];
+                for (var s = 0; s < items.length; s++) {
+                    var rel = items[s].path.slice(prefix.length);
+                    if (rel) stripped.push({ path: rel, blob: items[s].blob, size: items[s].size });
+                }
+                if (stripped.length) items = stripped;
+            }
+        }
+        var byPath = new Map();
+        for (var m = 0; m < items.length; m++) byPath.set(items[m].path, items[m]);
+        items = Array.from(byPath.values());
+        items.sort(function (a, b) { return a.path.localeCompare(b.path); });
+
+        var name = String(opts.name || rootName || '').trim();
+        if (!name) {
+            if (items.length === 1) {
+                var base = baseName(items[0].path);
+                name = stripExt(base) || base;
+            } else {
+                name = '导入的游戏';
+            }
+        }
+        name = name.slice(0, 120) || '导入的游戏';
+        var totalBytes = 0;
+        for (var z = 0; z < items.length; z++) totalBytes += items[z].size || 0;
+        var autoEngine = detectEngine(items.map(function (it) { return it.path; }));
+        var id = newGameId();
+        var game = normalizeGameRecord({
+            id: id, name: name, autoEngine: autoEngine, engine: '', startup: '', args: '',
+            backend: 'auto', platform: 'wasm', tags: '', addedAt: Date.now(),
+            lastPlayed: 0, playCount: 0, size: totalBytes, fileCount: items.length
+        });
+        var title = '正在导入「' + name + '」';
+        showImportProgress(title);
+        updateImportProgress(title, 0, items.length, 0, totalBytes, '');
+        try {
+            var db = await openDB();
+            await writeGameFiles(db, id, items, function (done, total, bytes, totalBytesNow) {
+                updateImportProgress(title, done, total, bytes, totalBytesNow, '');
+            });
+            await putGame(game);
+            state.games.push(game);
+            hideImportProgress();
+            renderAll();
+            if (!autoEngine) {
+                toast('已导入，请确认内核类型');
+                openDetail(id);
+            } else {
+                toast('已导入：' + name);
+            }
+            return game;
+        } catch (err) {
+            try { await deleteGameStorage(id); } catch (e) {}
+            hideImportProgress();
+            throw err;
+        }
+    }
+    async function importZipFile(file) {
+        if (!file) return;
+        showImportProgress('正在读取压缩包「' + file.name + '」');
+        updateImportProgress('正在读取压缩包「' + file.name + '」', 0, 1, 0, file.size || 0, '');
+        try {
+            var buf = await file.arrayBuffer();
+            updateImportProgress('正在解压「' + file.name + '」', 1, 1, file.size || buf.byteLength, file.size || buf.byteLength, '');
+            var entries = await parseZipBuffer(buf);
+            if (!entries.length) throw new Error('压缩包内没有文件');
+            var raw = [];
+            for (var i = 0; i < entries.length; i++) {
+                raw.push({
+                    path: entries[i].name,
+                    blob: new Blob([entries[i].data]),
+                    size: entries[i].data.length
+                });
+            }
+            hideImportProgress();
+            await importEntries(raw, { stripRoot: true, name: stripExt(baseName(file.name)) });
+        } catch (err) {
+            hideImportProgress();
+            throw err;
+        }
+    }
+    async function importFromFiles(files, fromDirectory) {
+        if (!files || !files.length) return;
+        if (!fromDirectory && files.length === 1 && /\.zip$/i.test(files[0].name)) {
+            await importZipFile(files[0]);
+            return;
+        }
+        var raw = [];
+        for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            raw.push({ path: fromDirectory ? (f.webkitRelativePath || f.name) : f.name, blob: f, size: f.size });
+        }
+        await importEntries(raw, { stripRoot: !!fromDirectory });
+    }
+    function readAllDirectoryEntries(reader) {
+        return new Promise(function (resolve, reject) {
+            var out = [];
+            function next() {
+                reader.readEntries(function (batch) {
+                    if (!batch || !batch.length) { resolve(out); return; }
+                    out = out.concat(Array.prototype.slice.call(batch));
+                    next();
+                }, reject);
+            }
+            next();
+        });
+    }
+    async function walkFileSystemEntry(entry, prefix, out) {
+        if (!entry) return;
+        if (entry.isFile) {
+            var file = await new Promise(function (resolve, reject) { entry.file(resolve, reject); });
+            out.push({ path: prefix + entry.name, file: file });
+        } else if (entry.isDirectory) {
+            var reader = entry.createReader();
+            var children = await readAllDirectoryEntries(reader);
+            for (var i = 0; i < children.length; i++) {
+                await walkFileSystemEntry(children[i], prefix + entry.name + '/', out);
+            }
+        }
+    }
+    async function handleDrop(event) {
+        event.preventDefault();
+        dom.launcher.classList.remove('drag-over');
+        var dt = event.dataTransfer;
+        if (!dt) return;
+        var entries = [];
+        var items = dt.items ? Array.prototype.slice.call(dt.items) : [];
+        for (var i = 0; i < items.length; i++) {
+            if (items[i].kind !== 'file') continue;
+            var entry = null;
+            try {
+                if (typeof items[i].webkitGetAsEntry === 'function') entry = items[i].webkitGetAsEntry();
+            } catch (e) {}
+            if (entry) entries.push(entry);
+        }
+        try {
+            if (!entries.length) {
+                var files = dt.files ? Array.prototype.slice.call(dt.files) : [];
+                if (!files.length) return;
+                await importFromFiles(files, false);
+                return;
+            }
+            if (entries.length === 1 && entries[0].isFile) {
+                var single = await new Promise(function (resolve, reject) { entries[0].file(resolve, reject); });
+                if (/\.zip$/i.test(single.name)) await importZipFile(single);
+                else await importEntries([{ path: single.name, blob: single, size: single.size }],
+                    { stripRoot: false, name: stripExt(baseName(single.name)) });
+                return;
+            }
+            var hasDir = entries.some(function (e) { return e.isDirectory; });
+            var list = [];
+            for (var k = 0; k < entries.length; k++) await walkFileSystemEntry(entries[k], '', list);
+            if (!list.length) { toast('没有可导入的文件', true); return; }
+            if (!hasDir && list.length === 1 && /\.zip$/i.test(list[0].file.name)) {
+                await importZipFile(list[0].file);
+                return;
+            }
+            await importEntries(list.map(function (x) {
+                return { path: x.path, blob: x.file, size: x.file.size };
+            }), { stripRoot: hasDir });
+        } catch (err) {
+            hideImportProgress();
+            showToastError(err);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Library / history / settings rendering
+    // ---------------------------------------------------------------------
+    function tagsOf(game) {
+        var raw = String(game.tags || '');
+        var parts = raw.split(/[,，]/);
+        var out = [];
+        for (var i = 0; i < parts.length; i++) {
+            var t = parts[i].trim();
+            if (t && out.indexOf(t) < 0) out.push(t);
+        }
+        return out;
+    }
+    function normalizeTagsInput(text) {
+        return tagsOf({ tags: text }).join(', ');
+    }
+    function switchTab(tab) {
+        state.activeTab = tab;
+        renderTabs();
+        if (tab === 'library') renderLibrary();
+        else if (tab === 'history') renderHistory();
+        else if (tab === 'settings') renderSettings();
+    }
+    function renderTabs() {
+        for (var i = 0; i < dom.tabs.length; i++) {
+            dom.tabs[i].classList.toggle('active', dom.tabs[i].getAttribute('data-tab') === state.activeTab);
+        }
+        dom.tabLibrary.classList.toggle('hidden', state.activeTab !== 'library');
+        dom.tabHistory.classList.toggle('hidden', state.activeTab !== 'history');
+        dom.tabSettings.classList.toggle('hidden', state.activeTab !== 'settings');
+    }
+    function renderAll() {
+        if (!state.loaded) return;
+        renderTabs();
+        renderLibrary();
+        renderHistory();
+        if (state.activeTab === 'settings') renderSettings();
+    }
+    function filteredGames() {
+        var q = state.search.trim().toLowerCase();
+        var out = [];
+        for (var i = 0; i < state.games.length; i++) {
+            var g = state.games[i];
+            var engine = resolveEngine(g);
+            var tags = tagsOf(g);
+            if (state.tagFilter && tags.indexOf(state.tagFilter) < 0) continue;
+            if (q) {
+                var hay = [g.name, g.tags, engine, engineLabel(engine), g.autoEngine, g.startup].join(' ').toLowerCase();
+                if (hay.indexOf(q) < 0) continue;
+            }
+            out.push(g);
+        }
+        out.sort(function (a, b) {
+            return String(a.name).localeCompare(String(b.name), 'zh-CN');
+        });
+        return out;
+    }
+    function renderLibrary() {
+        if (!dom.gameGrid) return;
+        dom.libraryCount.textContent = state.games.length ? '共 ' + state.games.length + ' 个' : '';
+        var tagSet = {};
+        for (var i = 0; i < state.games.length; i++) {
+            var ts = tagsOf(state.games[i]);
+            for (var t = 0; t < ts.length; t++) tagSet[ts[t]] = true;
+        }
+        var tags = Object.keys(tagSet).sort(function (a, b) { return a.localeCompare(b, 'zh-CN'); });
+        if (state.tagFilter && !tagSet[state.tagFilter]) state.tagFilter = '';
+        var chips = '';
+        if (tags.length) {
+            chips += '<button class="chip' + (!state.tagFilter ? ' active' : '') + '" data-tag="">全部</button>';
+            for (var c = 0; c < tags.length; c++) {
+                chips += '<button class="chip' + (state.tagFilter === tags[c] ? ' active' : '') +
+                    '" data-tag="' + esc(tags[c]) + '">' + esc(tags[c]) + '</button>';
+            }
+        }
+        dom.tagChips.innerHTML = chips;
+
+        var games = filteredGames();
+        if (!state.games.length) {
+            dom.libraryEmpty.classList.remove('hidden');
+            dom.gameGrid.innerHTML = '';
+            return;
+        }
+        dom.libraryEmpty.classList.add('hidden');
+        if (!games.length) {
+            dom.gameGrid.innerHTML = '<div class="empty compact">没有匹配的游戏。</div>';
+            return;
+        }
+        var html = '';
+        for (var g = 0; g < games.length; g++) {
+            var game = games[g];
+            var engine = resolveEngine(game);
+            var tagsHtml = '';
+            var gtags = tagsOf(game);
+            for (var ti = 0; ti < gtags.length; ti++) {
+                tagsHtml += '<span class="tag">' + esc(gtags[ti]) + '</span>';
+            }
+            html += '<div class="game-card" data-id="' + esc(game.id) + '">' +
+                '<div class="game-card-top">' +
+                    '<div class="game-title">' + esc(game.name) + '</div>' +
+                    badgeHtml(engine) +
+                '</div>' +
+                '<div class="game-meta">' + (game.fileCount || 0) + ' 个文件 · ' + fmtSize(game.size) +
+                    (game.lastPlayed ? ' · 已启动 ' + game.playCount + ' 次' : '') + '</div>' +
+                (tagsHtml ? '<div class="game-tags">' + tagsHtml + '</div>' : '') +
+                '<div class="game-sub">' + esc(engineSubtitle(engine)) + '</div>' +
+                '<div class="game-actions">' +
+                    '<button class="btn primary" data-action="launch">启动</button>' +
+                    '<button class="btn" data-action="detail">详情</button>' +
+                '</div>' +
+            '</div>';
+        }
+        dom.gameGrid.innerHTML = html;
+    }
+    function renderHistory() {
+        if (!dom.historyList) return;
+        var rows = state.games.filter(function (g) { return g.playCount > 0; });
+        rows.sort(function (a, b) { return (b.lastPlayed || 0) - (a.lastPlayed || 0); });
+        dom.historyCount.textContent = rows.length ? '共 ' + rows.length + ' 条' : '';
+        if (!rows.length) {
+            dom.historyEmpty.classList.remove('hidden');
+            dom.historyList.innerHTML = '';
+            return;
+        }
+        dom.historyEmpty.classList.add('hidden');
+        var html = '';
+        for (var i = 0; i < rows.length; i++) {
+            var g = rows[i];
+            var engine = resolveEngine(g);
+            html += '<div class="history-row" data-id="' + esc(g.id) + '">' +
+                '<div class="history-info">' +
+                    '<div class="history-name">' + esc(g.name) + '</div>' +
+                    '<div class="history-meta">' +
+                        badgeHtml(engine) +
+                        '<span>' + fmtTime(g.lastPlayed) + '</span>' +
+                        '<span>启动 ' + g.playCount + ' 次</span>' +
+                    '</div>' +
+                '</div>' +
+                '<div class="history-actions">' +
+                    '<button class="btn primary small" data-action="launch">启动</button>' +
+                    '<button class="btn small" data-action="detail">详情</button>' +
+                '</div>' +
+            '</div>';
+        }
+        dom.historyList.innerHTML = html;
+    }
+    function renderSettings() {
+        if (!dom.settingsContent) return;
+        dom.settingsContent.innerHTML =
+            '<section class="card">' +
+                '<h3>启动</h3>' +
+                '<label class="switch-row"><input type="checkbox" id="set-show-log"' +
+                    (state.settings.showLogOnLaunch ? ' checked' : '') + '><span>启动游戏时自动打开日志面板</span></label>' +
+                '<p class="hint">运行中按 <code>&#96;</code> 可切换日志；右下角可随时返回启动器。</p>' +
+            '</section>' +
+            '<section class="card">' +
+                '<h3>浏览器存储</h3>' +
+                '<p class="hint" id="storage-usage">正在读取存储用量…</p>' +
+                '<div class="settings-actions"><button class="btn subtle" data-setting-action="persist">申请持久化存储</button></div>' +
+                '<p class="hint">游戏文件与每款游戏的独立存档保存在当前浏览器的 IndexedDB 中；清除站点数据会一并清空。</p>' +
+            '</section>' +
+            '<section class="card">' +
+                '<h3>数据管理</h3>' +
+                '<div class="settings-actions">' +
+                    '<button class="btn subtle" data-setting-action="clear-history">清空历史记录</button>' +
+                    '<button class="btn danger-soft" data-setting-action="clear-saves">清空全部存档</button>' +
+                    '<button class="btn danger-soft" data-setting-action="clear-library">清空游戏库</button>' +
+                '</div>' +
+                '<p class="hint">“清空游戏库”只删除已导入的游戏文件；全部存档请在单独按钮中清理。</p>' +
+            '</section>';
+        updateStorageText();
+    }
+    async function updateStorageText() {
+        var el = byId('storage-usage');
+        if (!el) return;
+        if (!navigator.storage || typeof navigator.storage.estimate !== 'function') {
+            el.textContent = '当前浏览器不支持存储用量查询。';
+            return;
+        }
+        try {
+            var est = await navigator.storage.estimate();
+            el.textContent = '已使用 ' + fmtSize(est.usage || 0) +
+                ' / 浏览器配额约 ' + fmtSize(est.quota || 0) + '。';
+        } catch (e) {
+            el.textContent = '无法读取存储用量。';
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Detail modal
+    // ---------------------------------------------------------------------
+    function findGame(id) {
+        for (var i = 0; i < state.games.length; i++) {
+            if (state.games[i].id === id) return state.games[i];
+        }
+        return null;
+    }
+    function resolvedDetailEngine() {
+        var game = findGame(state.detailId);
+        var override = normalizeEngine(dom.detailEngine.value);
+        return override || (game ? normalizeEngine(game.autoEngine) : '') || 'krkr';
+    }
+    function syncDetailEngineFields() {
+        var game = findGame(state.detailId);
+        if (!game) return;
+        var engine = resolvedDetailEngine();
+        dom.detailKrkr.classList.toggle('hidden', engine !== 'krkr');
+        dom.detailOa.classList.toggle('hidden', engine !== 'artemis');
+        if (engine === 'krkr') {
+            dom.detailStartup.placeholder = '留空自动找 data.xp3 / *.xp3；目录项目会直接传目录';
+            dom.detailStartup.disabled = false;
+        } else if (engine === 'artemis') {
+            dom.detailStartup.placeholder = '留空自动找 root.pfs / *.pfs；解包项目传目录';
+            dom.detailStartup.disabled = false;
+        } else {
+            dom.detailStartup.placeholder = 'ONScripter 会自动探测游戏目录';
+            dom.detailStartup.disabled = true;
+        }
+        dom.detailSavePath.textContent = SAVE_MOUNT + '/' + engine + '/' + game.id;
+    }
+    function openDetail(id) {
+        var game = findGame(id);
+        if (!game) return;
+        state.detailId = id;
+        dom.detailName.value = game.name || '';
+        if (game.autoEngine) {
+            dom.detailAutoEngine.textContent = engineLabel(game.autoEngine) + ' · ' + engineSubtitle(game.autoEngine);
+            dom.detailAutoEngine.className = 'badge ' + game.autoEngine;
+        } else {
+            dom.detailAutoEngine.textContent = '未识别';
+            dom.detailAutoEngine.className = 'badge unknown';
+        }
+        dom.detailEngine.value = normalizeEngine(game.engine) || '';
+        dom.detailStartup.value = game.startup || '';
+        dom.detailArgs.value = game.args || '';
+        dom.detailTags.value = game.tags || '';
+        dom.detailBackend.value = game.backend || 'auto';
+        dom.detailPlatform.value = game.platform || 'wasm';
+        dom.detailOverlay.classList.remove('hidden');
+        syncDetailEngineFields();
+    }
+    function closeDetail() {
+        state.detailId = null;
+        dom.detailOverlay.classList.add('hidden');
+    }
+    function collectDetail(game) {
+        var name = dom.detailName.value.trim();
+        if (!name) throw new Error('游戏名称不能为空');
+        game.name = name.slice(0, 120);
+        game.engine = normalizeEngine(dom.detailEngine.value);
+        game.startup = dom.detailStartup.value.trim();
+        game.args = dom.detailArgs.value.trim();
+        game.tags = normalizeTagsInput(dom.detailTags.value);
+        game.backend = dom.detailBackend.value === 'software' || dom.detailBackend.value === 'opengl'
+            ? dom.detailBackend.value : 'auto';
+        game.platform = dom.detailPlatform.value === 'android' || dom.detailPlatform.value === 'windows'
+            ? dom.detailPlatform.value : 'wasm';
+    }
+    async function saveDetail(close) {
+        var game = findGame(state.detailId);
+        if (!game) return null;
+        collectDetail(game);
+        await putGame(game);
+        renderAll();
+        if (close) closeDetail();
+        return game;
+    }
+
+    // ---------------------------------------------------------------------
+    // Launch plan + runtime
+    // ---------------------------------------------------------------------
+    function findStartupFile(files, configured, preferredName, suffix) {
+        if (configured) return cleanRelPath(configured);
+        var best = '';
+        var bestDepth = 1e9;
+        var pref = preferredName.toLowerCase();
+        var ext = suffix.toLowerCase();
+        for (var i = 0; i < files.length; i++) {
+            var p = String(files[i].path);
+            var b = baseName(p).toLowerCase();
+            if (b === pref) {
+                var d = p.split('/').length;
+                if (d < bestDepth || (d === bestDepth && p < best)) { best = p; bestDepth = d; }
+            }
+        }
+        if (best) return best;
+        for (var j = 0; j < files.length; j++) {
+            var p2 = String(files[j].path);
+            if (baseName(p2).toLowerCase().endsWith(ext)) {
+                var d2 = p2.split('/').length;
+                if (d2 < bestDepth || (d2 === bestDepth && p2 < best)) { best = p2; bestDepth = d2; }
+            }
+        }
+        return best;
+    }
+    function buildLaunchPlan(game, files) {
+        var engine = resolveEngine(game);
+        var eng = ENGINES[engine];
+        var root = GAMES_MOUNT + '/' + game.id;
+        var saveDir = SAVE_MOUNT + '/' + engine + '/' + game.id;
+        var argv = [];
+        var dataPath = root;
+        if (engine === 'krkr') {
+            var startup = findStartupFile(files, game.startup, 'data.xp3', '.xp3');
+            dataPath = startup ? root + '/' + startup : root;
+            argv.push(dataPath, '-save-dir=' + saveDir);
+            if (game.backend === 'software') argv.push('-render=software');
+            else if (game.backend === 'opengl') argv.push('-render=opengl');
+        } else if (engine === 'artemis') {
+            var pfs = findStartupFile(files, game.startup, 'root.pfs', '.pfs');
+            dataPath = pfs ? root + '/' + pfs : root;
+            argv.push(dataPath, '--save-dir=' + saveDir);
+            var platform = (game.platform === 'android' || game.platform === 'windows') ? game.platform : 'wasm';
+            argv.push('--platform=' + platform);
+        } else {
+            dataPath = root;
+            argv.push(dataPath, '--save-dir=' + saveDir);
+        }
+        var extra = splitArgs(game.args || '');
+        for (var i = 0; i < extra.length; i++) argv.push(extra[i]);
+        return {
+            engine: engine,
+            module: eng,
+            root: root,
+            saveDir: saveDir,
+            dataPath: dataPath,
+            argv: argv,
+            game: game
+        };
+    }
+    function enterRuntime(plan) {
+        state.runtimeActive = true;
+        state.launching = true;
+        state.runtimePlan = plan;
+        state.engineRunning = false;
+        state.returning = false;
+        dom.logEntries.innerHTML = '';
+        dom.launcher.classList.add('hidden');
+        dom.errorOverlay.classList.add('hidden');
+        dom.detailOverlay.classList.add('hidden');
+        dom.runtimeControls.classList.remove('hidden');
+        dom.logPanel.classList.add('hidden');
+        state.logOpen = false;
+        toggleLog(false);
+        dom.loadingLogo.textContent = plan.module.name;
+        dom.loadingSubtitle.textContent = plan.module.subtitle + ' · ' + plan.game.name;
+        dom.loading.classList.remove('hidden');
+        updateLoadingProgress('加载引擎模块…', 5);
+        document.title = plan.game.name + ' · NimbusVN';
+    }
+    function loadEngineScript(eng) {
+        if (typeof window[eng.factory] === 'function') return Promise.resolve();
+        return new Promise(function (resolve, reject) {
+            var script = document.createElement('script');
+            script.src = 'engines/' + eng.dir + '/index.js';
+            script.async = true;
+            script.onload = function () {
+                if (typeof window[eng.factory] === 'function') resolve();
+                else reject(new Error('引擎模块 ' + eng.dir + ' 未正确导出 ' + eng.factory));
+            };
+            script.onerror = function () {
+                reject(new Error('加载引擎模块失败：engines/' + eng.dir + '/index.js（请确认已构建该内核）'));
+            };
+            document.head.appendChild(script);
+        });
+    }
+    async function mountSaveFs(mod) {
+        var FS = mod.FS;
+        if (!FS.filesystems || !FS.filesystems.IDBFS) {
+            appendLog('warn', ['IDBFS 未链接，本次存档只保存在内存中']);
+            return false;
+        }
+        if (!FS.analyzePath(SAVE_MOUNT).exists) FS.mkdirTree(SAVE_MOUNT);
+        var mounted = false;
+        try {
+            var look = FS.lookupPath(SAVE_MOUNT, { follow_mount: false });
+            mounted = !!(look && look.node && look.node.mounted);
+        } catch (e) {}
+        if (!mounted) {
+            try {
+                FS.mount(FS.filesystems.IDBFS, {}, SAVE_MOUNT);
+                mounted = true;
+            } catch (e) {
+                appendLog('err', ['挂载浏览器存档失败：' + (e && e.message ? e.message : e)]);
+                return false;
+            }
+        }
+        if (mounted) {
+            await new Promise(function (resolve) {
+                FS.syncfs(true, function (err) {
+                    if (err) appendLog('err', ['读取浏览器存档失败：' + err]);
+                    else appendLog('log', ['浏览器存档已挂载：' + SAVE_MOUNT]);
+                    resolve();
+                });
+            });
+        }
+        return mounted;
+    }
+    async function populateGameFs(mod, plan, files) {
+        var FS = mod.FS;
+        FS.mkdirTree(plan.root);
+        var totalBytes = 0;
+        for (var t = 0; t < files.length; t++) totalBytes += Number(files[t].size) || 0;
+        var doneBytes = 0;
+        for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            var rel = cleanRelPath(f.path);
+            if (!rel) continue;
+            var full = plan.root + '/' + rel;
+            var slash = full.lastIndexOf('/');
+            if (slash > 0) FS.mkdirTree(full.slice(0, slash));
+            var bytes;
+            var data = f.data;
+            if (data && typeof data.arrayBuffer === 'function') {
+                bytes = new Uint8Array(await data.arrayBuffer());
+            } else if (data instanceof Uint8Array) {
+                bytes = data;
+            } else if (data instanceof ArrayBuffer) {
+                bytes = new Uint8Array(data);
+            } else {
+                bytes = new Uint8Array(data || []);
+            }
+            try { FS.unlink(full); } catch (e) {}
+            FS.writeFile(full, bytes);
+            doneBytes += Number(f.size) || bytes.length;
+            if ((i & 7) === 0 || i === files.length - 1) {
+                var pct = 30 + Math.round(doneBytes / Math.max(totalBytes, 1) * 55);
+                updateLoadingProgress('写入游戏数据：' + rel, Math.min(88, pct));
+                await tick();
+            }
+        }
+    }
+    function startSaveSync(mod) {
+        stopSaveSync();
+        state.saveSyncTimer = setInterval(function () { flushSaves(false); }, 5000);
+    }
+    function stopSaveSync() {
+        if (state.saveSyncTimer) {
+            clearInterval(state.saveSyncTimer);
+            state.saveSyncTimer = null;
+        }
+    }
+    function flushSaves(verbose) {
+        var mod = state.runtimeModule;
+        if (!mod || !mod.FS || typeof mod.FS.syncfs !== 'function' || state.saveSyncing) {
+            return Promise.resolve();
+        }
+        state.saveSyncing = true;
+        return new Promise(function (resolve) {
+            try {
+                mod.FS.syncfs(false, function (err) {
+                    state.saveSyncing = false;
+                    if (err) appendLog('err', ['存档同步失败：' + err]);
+                    else if (verbose) appendLog('log', ['存档已同步']);
+                    resolve();
+                });
+            } catch (e) {
+                state.saveSyncing = false;
+                if (verbose) appendLog('err', ['存档同步失败：' + (e && e.message ? e.message : e)]);
+                resolve();
+            }
+        });
+    }
+    async function bootRuntime(plan, files) {
+        updateLoadingProgress('加载引擎模块…', 8);
+        await loadEngineScript(plan.module);
+        var factory = window[plan.module.factory];
+        if (typeof factory !== 'function') {
+            throw new Error('引擎模块未导出 ' + plan.module.factory);
+        }
+        var baseUrl = new URL('engines/' + plan.module.dir + '/', document.baseURI).href;
+        var aborted = null;
+        var modConfig = {
+            canvas: dom.canvas,
+            thisProgram: plan.module.dir + '/index',
+            locateFile: function (file) { return baseUrl + file; },
+            print: function () { appendLog('log', Array.prototype.slice.call(arguments)); },
+            printErr: function () { appendLog('err', Array.prototype.slice.call(arguments)); },
+            setStatus: function (text) { onEngineStatus(text); },
+            onAbort: function (what) {
+                aborted = String(what || '引擎异常终止');
+                showRuntimeError(aborted);
+            },
+            onExit: function (code) {
+                appendLog('log', ['引擎已退出，返回码 ' + code]);
+            }
+        };
+        updateLoadingProgress('实例化引擎…', 12);
+        var mod = await factory(modConfig);
+        if (aborted) throw new Error(aborted);
+        state.runtimeModule = mod;
+        if (!mod.FS) throw new Error('引擎模块未导出 FS');
+        if (typeof mod.callMain !== 'function') throw new Error('引擎模块未导出 callMain');
+
+        updateLoadingProgress('挂载浏览器存档…', 22);
+        await mountSaveFs(mod);
+        try { mod.FS.mkdirTree(plan.saveDir); } catch (e) {}
+
+        updateLoadingProgress('写入游戏数据到内存文件系统…', 30);
+        await populateGameFs(mod, plan, files);
+
+        updateLoadingProgress('启动引擎…', 92);
+        startSaveSync(mod);
+        state.engineRunning = true;
+        state.launching = false;
+        appendLog('sys', ['[launcher] 内核=' + plan.engine + ' 游戏=' + plan.game.name]);
+        appendLog('log', ['[launcher] 启动参数：' + JSON.stringify(plan.argv)]);
+        try {
+            mod.callMain(plan.argv);
+        } catch (err) {
+            throw new Error('引擎启动失败：' + (err && err.message ? err.message : String(err)));
+        }
+        setTimeout(function () {
+            dom.loading.classList.add('hidden');
+        }, 50);
+        if (state.settings.showLogOnLaunch) toggleLog(true);
+    }
+    async function launchGame(id) {
+        if (state.launching || state.engineRunning) return;
+        if (!hasSharedArrayBuffer) {
+            showEnvWarning();
+            toast('需要 SharedArrayBuffer 才能启动多线程 WebAssembly，请使用带 COOP/COEP 头的服务器', true);
+            return;
+        }
+        var game = findGame(id);
+        if (!game) { toast('找不到游戏记录', true); return; }
+        state.launching = true;
+        var files;
+        var plan;
+        try {
+            files = await getGameFiles(game.id);
+            if (!files.length) throw new Error('游戏文件不存在，请重新导入');
+            plan = buildLaunchPlan(game, files);
+        } catch (err) {
+            state.launching = false;
+            showToastError(err);
+            return;
+        }
+        game.lastPlayed = Date.now();
+        game.playCount = (game.playCount || 0) + 1;
+        putGame(game).catch(function (e) { console.warn('[launcher] 记录历史失败', e); });
+        closeDetail();
+        enterRuntime(plan);
+        try {
+            await bootRuntime(plan, files);
+        } catch (err) {
+            state.launching = false;
+            state.engineRunning = false;
+            showRuntimeError(err && err.message ? err.message : String(err));
+        }
+    }
+    async function returnToLauncher() {
+        if (state.returning) return;
+        state.returning = true;
+        stopSaveSync();
+        try { await flushSaves(false); } catch (e) {}
+        try {
+            if (state.runtimeModule && state.runtimeModule.PThread &&
+                typeof state.runtimeModule.PThread.terminateAllThreads === 'function') {
+                state.runtimeModule.PThread.terminateAllThreads();
+            }
+        } catch (e) {}
+        location.href = location.pathname;
+    }
+
+    // ---------------------------------------------------------------------
+    // Save export / import (runtime log panel)
+    // ---------------------------------------------------------------------
+    function collectFsFiles(FS, dir, prefix, out) {
+        var names;
+        try { names = FS.readdir(dir); } catch (e) { return; }
+        for (var i = 0; i < names.length; i++) {
+            var n = names[i];
+            if (n === '.' || n === '..') continue;
+            var full = dir + '/' + n;
+            var rel = prefix ? prefix + '/' + n : n;
+            var st;
+            try { st = FS.stat(full); } catch (e) { continue; }
+            if (FS.isDir(st.mode)) collectFsFiles(FS, full, rel, out);
+            else out.push({ name: rel, data: FS.readFile(full) });
+        }
+    }
+    async function exportSaves() {
+        var plan = state.runtimePlan;
+        var mod = state.runtimeModule;
+        if (!plan || !mod || !mod.FS) { toast('引擎尚未就绪', true); return; }
+        try {
+            var files = [];
+            collectFsFiles(mod.FS, plan.saveDir, '', files);
+            if (!files.length) {
+                appendLog('log', ['当前游戏还没有可导出的存档']);
+                toast('当前游戏还没有存档文件');
+                return;
+            }
+            var zip = makeZip(files);
+            var stamp = new Date().toISOString().slice(0, 10);
+            var filename = safeFileName(plan.game.name) + '-saves-' + stamp + '.zip';
+            downloadBlob(new Blob([zip], { type: 'application/zip' }), filename);
+            appendLog('log', ['已导出 ' + files.length + ' 个存档文件：' + filename]);
+            toast('已导出存档：' + files.length + ' 个文件');
+        } catch (err) {
+            appendLog('err', ['导出存档失败：' + (err && err.message ? err.message : err)]);
+            toast('导出存档失败', true);
+        }
+    }
+    async function importSaveFile(file) {
+        var plan = state.runtimePlan;
+        var mod = state.runtimeModule;
+        if (!plan || !mod || !mod.FS) { toast('引擎尚未就绪', true); return; }
+        if (!file) return;
+        try {
+            var buf = await file.arrayBuffer();
+            var entries = await parseZipBuffer(buf);
+            var count = 0;
+            for (var i = 0; i < entries.length; i++) {
+                var rel = cleanRelPath(entries[i].name);
+                if (!rel) continue;
+                var dest = plan.saveDir + '/' + rel;
+                var slash = dest.lastIndexOf('/');
+                if (slash > 0) mod.FS.mkdirTree(dest.slice(0, slash));
+                try { mod.FS.unlink(dest); } catch (e) {}
+                mod.FS.writeFile(dest, entries[i].data);
+                count++;
+            }
+            if (count) await flushSaves(true);
+            appendLog('log', ['已导入 ' + count + ' 个存档文件']);
+            toast('已导入 ' + count + ' 个存档文件');
+        } catch (err) {
+            appendLog('err', ['导入存档失败：' + (err && err.message ? err.message : err)]);
+            toast('导入存档失败：' + (err && err.message ? err.message : err), true);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Environment / audio unlock
+    // ---------------------------------------------------------------------
+    function showEnvWarning() {
+        var msgs = [];
+        if (!hasSharedArrayBuffer) {
+            msgs.push('当前页面没有 SharedArrayBuffer：需要带 <code>Cross-Origin-Opener-Policy: same-origin</code> 与 ' +
+                '<code>Cross-Origin-Embedder-Policy: require-corp</code> 响应头的服务器（仓库自带 <code>serve.py</code> / <code>wasm_server.py</code>）。');
+        }
+        if (location.protocol === 'file:') {
+            msgs.push('请不要直接双击打开 <code>file://</code>，请通过本地或 HTTPS 服务器访问。');
+        }
+        if (msgs.length && dom.envWarning) {
+            dom.envWarning.innerHTML = msgs.join('<br>');
+            dom.envWarning.classList.remove('hidden');
+        }
+    }
+    function installAudioUnlock() {
+        var OrigAC = window.AudioContext || window.webkitAudioContext;
+        if (!OrigAC) return;
+        var audioContexts = [];
+        function PatchedAC() {
+            var ctx = new OrigAC(arguments[0]);
+            audioContexts.push(ctx);
+            return ctx;
+        }
+        PatchedAC.prototype = OrigAC.prototype;
+        try {
+            Object.getOwnPropertyNames(OrigAC).forEach(function (k) {
+                if (!(k in PatchedAC)) {
+                    try { PatchedAC[k] = OrigAC[k]; } catch (e) {}
+                }
+            });
+        } catch (e) {}
+        window.AudioContext = PatchedAC;
+        if (window.webkitAudioContext) window.webkitAudioContext = PatchedAC;
+        function unlock() {
+            for (var i = 0; i < audioContexts.length; i++) {
+                try {
+                    if (audioContexts[i] && audioContexts[i].state === 'suspended') {
+                        audioContexts[i].resume().catch(function () {});
+                    }
+                } catch (e) {}
+            }
+            try {
+                if (window.__nimbusModule && window.__nimbusModule.SDL3 && window.__nimbusModule.SDL3.audioContext) {
+                    var ctx = window.__nimbusModule.SDL3.audioContext;
+                    if (ctx && ctx.state === 'suspended') ctx.resume().catch(function () {});
+                }
+            } catch (e) {}
+        }
+        document.addEventListener('pointerdown', unlock, true);
+        document.addEventListener('keydown', unlock, true);
+        document.addEventListener('touchstart', unlock, true);
+    }
+
+    // ---------------------------------------------------------------------
+    // Event wiring
+    // ---------------------------------------------------------------------
+    function bindEvents() {
+        // Tabs
+        for (var i = 0; i < dom.tabs.length; i++) {
+            (function (btn) {
+                btn.addEventListener('click', function () {
+                    switchTab(btn.getAttribute('data-tab'));
+                });
+            })(dom.tabs[i]);
+        }
+        // Import buttons / inputs
+        byId('btn-import-files').addEventListener('click', function () { dom.fileInput.click(); });
+        byId('btn-import-dir').addEventListener('click', function () { dom.dirInput.click(); });
+        byId('btn-import-zip').addEventListener('click', function () { dom.zipInput.click(); });
+        dom.fileInput.addEventListener('change', async function (e) {
+            var files = Array.prototype.slice.call(e.target.files || []);
+            e.target.value = '';
+            if (!files.length) return;
+            try { await importFromFiles(files, false); }
+            catch (err) { hideImportProgress(); showToastError(err); }
+        });
+        dom.dirInput.addEventListener('change', async function (e) {
+            var files = Array.prototype.slice.call(e.target.files || []);
+            e.target.value = '';
+            if (!files.length) return;
+            try { await importFromFiles(files, true); }
+            catch (err) { hideImportProgress(); showToastError(err); }
+        });
+        dom.zipInput.addEventListener('change', async function (e) {
+            var file = e.target.files && e.target.files[0];
+            e.target.value = '';
+            if (!file) return;
+            try { await importZipFile(file); }
+            catch (err) { hideImportProgress(); showToastError(err); }
+        });
+        // Search / tag filter
+        dom.searchInput.addEventListener('input', function () {
+            state.search = dom.searchInput.value;
+            renderLibrary();
+        });
+        dom.tagChips.addEventListener('click', function (e) {
+            var chip = e.target.closest('[data-tag]');
+            if (!chip) return;
+            state.tagFilter = chip.getAttribute('data-tag') || '';
+            renderLibrary();
+        });
+        // Game card / history action delegation
+        dom.gameGrid.addEventListener('click', function (e) {
+            var btn = e.target.closest('[data-action]');
+            if (!btn) return;
+            var card = e.target.closest('[data-id]');
+            if (!card) return;
+            var id = card.getAttribute('data-id');
+            var action = btn.getAttribute('data-action');
+            if (action === 'launch') launchGame(id);
+            else if (action === 'detail') openDetail(id);
+        });
+        dom.historyList.addEventListener('click', function (e) {
+            var btn = e.target.closest('[data-action]');
+            if (!btn) return;
+            var row = e.target.closest('[data-id]');
+            if (!row) return;
+            var id = row.getAttribute('data-id');
+            var action = btn.getAttribute('data-action');
+            if (action === 'launch') launchGame(id);
+            else if (action === 'detail') openDetail(id);
+        });
+        byId('btn-clear-history-top').addEventListener('click', clearHistory);
+        // Settings delegated events
+        dom.settingsContent.addEventListener('change', async function (e) {
+            if (e.target && e.target.id === 'set-show-log') {
+                state.settings.showLogOnLaunch = !!e.target.checked;
+                try { await putKv('settings', state.settings); } catch (err) { console.warn(err); }
+            }
+        });
+        dom.settingsContent.addEventListener('click', async function (e) {
+            var btn = e.target.closest('[data-setting-action]');
+            if (!btn) return;
+            var action = btn.getAttribute('data-setting-action');
+            try {
+                if (action === 'persist') {
+                    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+                        var ok = await navigator.storage.persist();
+                        toast(ok ? '已获得持久化存储' : '浏览器未授予持久化存储');
+                        updateStorageText();
+                    } else {
+                        toast('当前浏览器不支持持久化存储 API', true);
+                    }
+                } else if (action === 'clear-history') {
+                    await clearHistory();
+                } else if (action === 'clear-saves') {
+                    if (!confirm('确定清空所有游戏的浏览器存档？此操作不可撤销。')) return;
+                    await deleteDatabase(SAVE_MOUNT);
+                    toast('已清空全部存档');
+                } else if (action === 'clear-library') {
+                    if (!confirm('确定清空游戏库及所有已导入的游戏文件？存档不会被删除。')) return;
+                    var db = await openDB();
+                    var tx = db.transaction(['games', 'files'], 'readwrite');
+                    tx.objectStore('games').clear();
+                    tx.objectStore('files').clear();
+                    await txPromise(tx);
+                    state.games = [];
+                    renderAll();
+                    renderSettings();
+                    toast('已清空游戏库');
+                }
+            } catch (err) {
+                showToastError(err);
+            }
+        });
+        // Drag/drop
+        ['dragenter', 'dragover'].forEach(function (type) {
+            dom.launcher.addEventListener(type, function (e) {
+                e.preventDefault();
+                if (e.dataTransfer) { try { e.dataTransfer.dropEffect = 'copy'; } catch (err) {} }
+                dom.launcher.classList.add('drag-over');
+            });
+        });
+        ['dragleave', 'dragend'].forEach(function (type) {
+            dom.launcher.addEventListener(type, function (e) {
+                if (type === 'dragleave' && e.relatedTarget && dom.launcher.contains(e.relatedTarget)) return;
+                dom.launcher.classList.remove('drag-over');
+            });
+        });
+        dom.launcher.addEventListener('drop', handleDrop);
+
+        // Detail modal
+        byId('btn-detail-close').addEventListener('click', closeDetail);
+        dom.detailOverlay.addEventListener('click', function (e) {
+            if (e.target === dom.detailOverlay) closeDetail();
+        });
+        dom.detailEngine.addEventListener('change', syncDetailEngineFields);
+        byId('btn-detail-save').addEventListener('click', async function () {
+            try {
+                await saveDetail(false);
+                toast('已保存');
+            } catch (err) { showToastError(err); }
+        });
+        byId('btn-detail-launch').addEventListener('click', async function () {
+            try {
+                var game = await saveDetail(false);
+                if (game) { closeDetail(); await launchGame(game.id); }
+            } catch (err) { showToastError(err); }
+        });
+        byId('btn-detail-delete').addEventListener('click', async function () {
+            var game = findGame(state.detailId);
+            if (!game) return;
+            if (!confirm('确定删除「' + game.name + '」及其导入的文件和存档？此操作不可撤销。')) return;
+            try {
+                await deleteGameStorage(game.id);
+                state.games = state.games.filter(function (g) { return g.id !== game.id; });
+                closeDetail();
+                renderAll();
+                if (state.activeTab === 'settings') renderSettings();
+                toast('已删除：' + game.name);
+            } catch (err) { showToastError(err); }
+        });
+
+        // Runtime overlay buttons
+        byId('btn-runtime-home').addEventListener('click', returnToLauncher);
+        byId('btn-error-home').addEventListener('click', returnToLauncher);
+        byId('btn-error-reload').addEventListener('click', function () { location.reload(); });
+        byId('btn-runtime-log').addEventListener('click', function () { toggleLog(); });
+        byId('btn-close-log').addEventListener('click', function () { toggleLog(false); });
+        byId('btn-clear-log').addEventListener('click', function () { dom.logEntries.innerHTML = ''; });
+        byId('btn-export-save').addEventListener('click', exportSaves);
+        byId('btn-import-save').addEventListener('click', function () { dom.saveInput.click(); });
+        dom.saveInput.addEventListener('change', async function (e) {
+            var file = e.target.files && e.target.files[0];
+            e.target.value = '';
+            if (file) await importSaveFile(file);
+        });
+
+        // Global errors
+        window.addEventListener('error', function (e) {
+            var detail = '';
+            if (e.error) {
+                try { detail = e.error.toString() + (e.error.stack ? '\n' + e.error.stack : ''); }
+                catch (x) { detail = String(e.error); }
+            }
+            if (!detail) detail = e.message || 'Unknown error';
+            appendLog('err', ['Global error: ' + detail]);
+            if (state.runtimeActive) showRuntimeError('运行时错误：' + detail);
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+            var detail = '';
+            try { detail = e.reason && e.reason.stack ? e.reason.stack : String(e.reason); }
+            catch (x) { detail = String(e.reason); }
+            appendLog('err', ['Unhandled rejection: ' + detail]);
+        });
+        window.addEventListener('keydown', function (e) {
+            if ((e.key === '`' || e.key === '~') && state.runtimeActive) {
+                e.preventDefault();
+                toggleLog();
+            }
+        });
+        // Save flush on hide/close
+        function flushOnLeave() { flushSaves(false); }
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'hidden') flushOnLeave();
+        });
+        window.addEventListener('pagehide', flushOnLeave);
+        window.addEventListener('beforeunload', flushOnLeave);
+        // Engine canvas context loss
+        dom.canvas.addEventListener('webglcontextlost', function (e) {
+            e.preventDefault();
+            showRuntimeError('WebGL 上下文丢失：浏览器或显卡不支持、或内存不足。');
+        }, false);
+    }
+    async function clearHistory() {
+        var changed = [];
+        for (var i = 0; i < state.games.length; i++) {
+            var g = state.games[i];
+            if (g.playCount || g.lastPlayed) {
+                g.playCount = 0;
+                g.lastPlayed = 0;
+                changed.push(g);
+            }
+        }
+        if (!changed.length) { toast('没有历史记录'); return; }
+        await putGames(changed);
+        renderAll();
+        toast('已清空历史记录');
+    }
+
+    // ---------------------------------------------------------------------
+    // Boot
+    // ---------------------------------------------------------------------
+    async function init() {
+        cacheDom();
+        bindEvents();
+        installAudioUnlock();
+        showEnvWarning();
+        dom.logPanel.classList.add('hidden');
+        dom.errorOverlay.classList.add('hidden');
+        dom.loading.classList.add('hidden');
+        dom.detailOverlay.classList.add('hidden');
+        dom.importOverlay.classList.add('hidden');
+        dom.runtimeControls.classList.add('hidden');
+        try {
+            var saved = await getKv('settings');
+            if (saved && typeof saved === 'object') {
+                state.settings.showLogOnLaunch = !!saved.showLogOnLaunch;
+            }
+        } catch (e) {}
+        try {
+            state.games = await loadAllGames();
+        } catch (err) {
+            console.error(err);
+            if (dom.storageWarning) {
+                dom.storageWarning.textContent = '无法读取浏览器游戏库：' + (err && err.message ? err.message : err);
+                dom.storageWarning.classList.remove('hidden');
+            }
+        }
+        state.loaded = true;
+        renderAll();
+    }
+    init().catch(function (err) {
+        console.error(err);
+        try { showToastError(err); } catch (e) {}
+    });
+})();
+</script>
+</body>
+</html>

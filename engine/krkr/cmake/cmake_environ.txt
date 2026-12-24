@@ -1,0 +1,73 @@
+set(KRKRSDL_ENVIRON_PATH ${KRKR_ROOT}/environ)
+
+# 文件/对话框/输入框的平台实现已迁到 engine/common/platform；这里只保留
+# 各平台的环境入口 + TJS 文件流/存储媒体绑定适配（文件/对话框/输入框直接用 common/platform）。
+if(OHOS)
+    set(KRKRSDL_ENVIRON_SRC
+        ${KRKRSDL_ENVIRON_PATH}/ohos/ohos_core.cpp
+        ${NIMBUS_OHOS_ENTRY_SRC}
+        )
+elseif(IOS)
+    # iOS：由 platform/ios 的 UIKit 管理页经 run_engine() 驱动 adapter。
+    set(KRKRSDL_ENVIRON_SRC
+        )
+else()
+    set(KRKRSDL_ENVIRON_SRC
+        ${NIMBUS_SDL_ENTRY_SRC}
+        )
+endif()
+
+if(ANDROID)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/android/android_core.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_file.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/sdl3/sdl3_thread.cpp)
+elseif(LINUX)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/linux/linux_core.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_file.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/sdl3/sdl3_thread.cpp)
+elseif(EMSCRIPTEN)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/wasm/wasm_core.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/wasm/wasm_file.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_thread.cpp)
+elseif(WINDOWS)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/windows/windows_core.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/sdl3/sdl3_thread.cpp)
+elseif(OHOS)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_file.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/ohos/ohos_thread.cpp)
+elseif(MACOS)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/apple/apple_core.mm)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/apple/apple_video.mm)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_file.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/sdl3/sdl3_thread.cpp)
+elseif(IOS)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/apple/apple_core.mm)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/iOS/ios_core.mm)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/apple/apple_video.mm)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_file.cpp)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/sdl3/sdl3_thread.cpp)
+else()
+    message(FATAL_ERROR "unsupported: ${CMAKE_SYSTEM_NAME}")
+endif()
+
+if(NOT OHOS AND NOT IOS AND ENABLE_AUTOTEST)
+    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/sdl3/sdl3_autotest.cpp)
+endif()
+
+if(NOT USE_FFMPEG)
+    if(ANDROID)
+        list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/android/android_video.cpp)
+    elseif(EMSCRIPTEN)
+        list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/wasm/wasm_video.cpp)
+    elseif(WINDOWS)
+        list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/windows/windows_video.cpp)
+    elseif(OHOS)
+        # OHOS uses FFmpeg for video; stubs already in ohos_core.cpp
+    elseif(IOS)
+        # iOS 当前提供空视频后端，调用方会回退到 NullLayerPlayer / NullOverlayPlayer。
+    elseif(MACOS)
+        # macOS 当前提供空视频后端，调用方会回退到 NullLayerPlayer / NullOverlayPlayer。
+    else()
+        message(FATAL_ERROR "unsupported: ${CMAKE_SYSTEM_NAME}")
+    endif()
+endif()

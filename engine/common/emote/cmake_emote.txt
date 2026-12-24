@@ -1,0 +1,46 @@
+# ---------------------------------------------------------------------------
+# nimbus_emote — 共享 E-mote 核心（engine/common/emote）
+#
+# 统一 krkr 与 artemis 两边的 E-mote 实现：
+#   psb_reader    PSB 容器读取（v1..v4、名称/字符串/资源表、加密与 BC3）
+#   emote_file    统一数据模型与解析（krkr / win / common、metadata、物理规则、图标资源）
+#   emote_physics 物理模拟（krkr 面向接口 + artemis 兼容外壳）
+#   emote_player  播放状态机（artemis 兼容接口）与时间线采样
+#   emote_render  姿态求值 / CPU 栅格 / GPU 部件输出
+#   bc7decomp     BC7/BPTC 图集解码
+#
+# 两个内核各自的适配层（krkr plugins/emoteplayer 兼容视图、artemis 直接引用共享头
+# 兼容头）都链接这一个动态库（Emscripten / iOS 仍静态链接），C++17，无引擎专属依赖。
+# Windows 产出 nimbus_emote.dll（与 ffmpeg.dll 同目录），其余平台为 libnimbus_emote.so。
+# ---------------------------------------------------------------------------
+set(NIMBUS_EMOTE_DIR ${CMAKE_CURRENT_LIST_DIR})
+
+set(NIMBUS_EMOTE_SOURCES
+    ${NIMBUS_EMOTE_DIR}/psb_reader.cpp
+    ${NIMBUS_EMOTE_DIR}/bc7decomp.cpp
+    ${NIMBUS_EMOTE_DIR}/emote_file.cpp
+    ${NIMBUS_EMOTE_DIR}/emote_physics.cpp
+    ${NIMBUS_EMOTE_DIR}/emote_player.cpp
+    ${NIMBUS_EMOTE_DIR}/emote_render.cpp
+    ${NIMBUS_EMOTE_DIR}/emote_runtime.cpp
+)
+if(EMSCRIPTEN OR IOS)
+    add_library(nimbus_emote STATIC ${NIMBUS_EMOTE_SOURCES})
+else()
+    add_library(nimbus_emote SHARED ${NIMBUS_EMOTE_SOURCES})
+    if(WIN32)
+        set_target_properties(nimbus_emote PROPERTIES
+            PREFIX ""
+            WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    endif()
+endif()
+# 公开包含目录为 engine/common，头文件以 "emote/xxx.h" 形式引入。
+target_include_directories(nimbus_emote PUBLIC ${NIMBUS_EMOTE_DIR}/..)
+set_target_properties(nimbus_emote PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(nimbus_emote PRIVATE /W4)
+else()
+    target_compile_options(nimbus_emote PRIVATE -Wall -Wextra -Wpedantic)
+endif()

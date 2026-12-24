@@ -1,0 +1,154 @@
+# ---------------------------------------------------------------------------
+# nimbus_platform — 共享平台壳（engine/common/platform）
+#
+# 目录约定（接口与实现分离，类似 SDL3）：platform/ 根目录只放接口头文件，
+# 具体实现按后端放在子目录，由这里按目标平台选择：
+#   根目录     PlatformHost（统一 entry/adapter 契约、host_* 宿主接口、触摸手势与输入队列；
+#             由 sdl3/ 和 ohos/ 两个后端各自实现同一套 host_* 与 run_engine）
+#   sdl3/     文件读写/目录/路径（SDL3 UTF-8）、原生消息框/选择器、输入框、
+#             SDL 平台名/语言/URL/tick、SDL3 音频输出、GLSurface（SDL_GL）
+#   win/      Win32 文件属性/截断/修改时间、OS 名称/版本/tick 让出
+#   unix/     POSIX 文件属性/截断/修改时间（Linux/macOS/iOS/Android/OHOS）、
+#             Linux OS 名称/版本
+#   wasm/     Emscripten 文件层（MEMFS/IDBFS + HTTP Range）、文件属性/截断、
+#             OS 名称/版本、OpenAL 音频输出（Web Audio）
+#   android/  Android JNI 输入框、OS 名称/版本
+#   apple/    macOS/iOS 内存信息、OS 名称/版本
+#   ohos/     OHOS 文件层 + dialog/输入框/OS 信息/OHAudio 音频输出、
+#             GLSurface（EGL）、EngineNapi（共享 NAPI 模块壳与统一 entry）、
+#             OhosHost（与 SdlHost 同契约的 host_* / run_engine 后端）
+#
+# 头文件以 "platform/xxx.h" 形式引入（公开包含目录为 engine/common）。
+# 非 Emscripten/iOS 平台产出动态库（Windows: nimbus_platform.dll；其余
+# libnimbus_platform.so），两个内核共享同一份实现；Emscripten/iOS 仍静态链接。
+# ---------------------------------------------------------------------------
+set(NIMBUS_PLATFORM_DIR ${CMAKE_CURRENT_LIST_DIR})
+
+set(NIMBUS_PLATFORM_SOURCES
+    ${NIMBUS_PLATFORM_DIR}/PlatformHost.cpp
+)
+# Common SDL3 app entry (real source in the sdl3 backend, compiled per engine
+# target with NIMBUS_ADAPTER_FN=<its EngineAdapter accessor>).
+if(NOT OHOS AND NOT IOS)
+    set(NIMBUS_SDL_ENTRY_SRC ${NIMBUS_PLATFORM_DIR}/sdl3/SdlEntry.cpp)
+endif()
+if(OHOS)
+    set(NIMBUS_OHOS_ENTRY_SRC ${NIMBUS_PLATFORM_DIR}/ohos/OhosEntry.cpp)
+    list(APPEND NIMBUS_PLATFORM_SOURCES
+        ${NIMBUS_PLATFORM_DIR}/ohos/PlatformFile.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/Dialog.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/InputBox.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/HardwareInfo.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/PlatformInfo.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/Audio.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/GLSurface.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/EngineNapi.cpp
+        ${NIMBUS_PLATFORM_DIR}/ohos/OhosHost.cpp
+        ${NIMBUS_PLATFORM_DIR}/unix/PlatformFileExt.cpp
+        ${NIMBUS_PLATFORM_DIR}/unix/MemoryInfo.cpp
+    )
+else()
+    list(APPEND NIMBUS_PLATFORM_SOURCES
+        ${NIMBUS_PLATFORM_DIR}/sdl3/SdlHost.cpp
+    )
+    if(ANDROID)
+        list(APPEND NIMBUS_PLATFORM_SOURCES
+            ${NIMBUS_PLATFORM_DIR}/sdl3/PlatformFile.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/Dialog.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/HardwareInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/PlatformInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/Audio.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/GLSurface.cpp
+            ${NIMBUS_PLATFORM_DIR}/android/InputBox.cpp
+            ${NIMBUS_PLATFORM_DIR}/android/PlatformInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/android/FpsJni.cpp
+            ${NIMBUS_PLATFORM_DIR}/unix/PlatformFileExt.cpp
+            ${NIMBUS_PLATFORM_DIR}/unix/MemoryInfo.cpp
+        )
+    elseif(EMSCRIPTEN)
+        list(APPEND NIMBUS_PLATFORM_SOURCES
+            ${NIMBUS_PLATFORM_DIR}/wasm/PlatformFile.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/Dialog.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/InputBox.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/HardwareInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/PlatformInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/GLSurface.cpp
+            ${NIMBUS_PLATFORM_DIR}/wasm/Audio.cpp
+            ${NIMBUS_PLATFORM_DIR}/wasm/PlatformFileExt.cpp
+            ${NIMBUS_PLATFORM_DIR}/wasm/MemoryInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/wasm/PlatformInfo.cpp
+        )
+    else()
+        list(APPEND NIMBUS_PLATFORM_SOURCES
+            ${NIMBUS_PLATFORM_DIR}/sdl3/PlatformFile.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/Dialog.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/InputBox.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/HardwareInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/PlatformInfo.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/Audio.cpp
+            ${NIMBUS_PLATFORM_DIR}/sdl3/GLSurface.cpp
+        )
+        if(WIN32)
+            list(APPEND NIMBUS_PLATFORM_SOURCES
+                ${NIMBUS_PLATFORM_DIR}/win/PlatformFileExt.cpp
+                ${NIMBUS_PLATFORM_DIR}/win/MemoryInfo.cpp
+                ${NIMBUS_PLATFORM_DIR}/win/PlatformInfo.cpp
+            )
+        elseif(APPLE)
+            list(APPEND NIMBUS_PLATFORM_SOURCES
+                ${NIMBUS_PLATFORM_DIR}/unix/PlatformFileExt.cpp
+                ${NIMBUS_PLATFORM_DIR}/apple/MemoryInfo.cpp
+                ${NIMBUS_PLATFORM_DIR}/apple/PlatformInfo.mm
+            )
+        else()
+            list(APPEND NIMBUS_PLATFORM_SOURCES
+                ${NIMBUS_PLATFORM_DIR}/unix/PlatformFileExt.cpp
+                ${NIMBUS_PLATFORM_DIR}/unix/MemoryInfo.cpp
+                ${NIMBUS_PLATFORM_DIR}/unix/PlatformInfo.cpp
+            )
+        endif()
+    endif()
+endif()
+
+if(EMSCRIPTEN OR IOS)
+    add_library(nimbus_platform STATIC ${NIMBUS_PLATFORM_SOURCES})
+else()
+    add_library(nimbus_platform SHARED ${NIMBUS_PLATFORM_SOURCES})
+    if(WIN32)
+        set_target_properties(nimbus_platform PROPERTIES
+            PREFIX ""
+            WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    endif()
+endif()
+target_include_directories(nimbus_platform PUBLIC ${NIMBUS_PLATFORM_DIR}/..)
+
+if(NOT OHOS)
+    find_package(SDL3 CONFIG REQUIRED)
+    find_package(SDL3_ttf CONFIG REQUIRED)
+    target_link_libraries(nimbus_platform PUBLIC SDL3::SDL3 SDL3_ttf::SDL3_ttf)
+    if(WIN32)
+        target_link_libraries(nimbus_platform PRIVATE psapi)
+    endif()
+else()
+    # OHOS 音频后端使用 OHAudio 与 hiLog；GLSurface/OhosHost 走 EGL/GLES3；
+    # EngineNapi 走 native_window 与 NAPI 运行时。
+    target_link_libraries(nimbus_platform PRIVATE ohaudio hilog_ndk.z EGL GLESv3 native_window ace_napi.z rawfile.z)
+endif()
+if(EMSCRIPTEN)
+    # Emscripten OpenAL -> Web Audio 映射（wasm/Audio.cpp）。
+    target_link_libraries(nimbus_platform PUBLIC openal)
+endif()
+
+set_target_properties(nimbus_platform PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
+if(APPLE)
+    set_target_properties(nimbus_platform PROPERTIES
+        OBJCXX_STANDARD 17
+        OBJCXX_STANDARD_REQUIRED ON)
+endif()
+if(MSVC)
+    target_compile_options(nimbus_platform PRIVATE /W4)
+else()
+    target_compile_options(nimbus_platform PRIVATE -Wall -Wextra -Wpedantic)
+endif()

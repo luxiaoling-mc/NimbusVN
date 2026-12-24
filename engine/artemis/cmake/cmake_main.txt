@@ -1,0 +1,335 @@
+# ---------------------------------------------------------------------------
+# artemis 内核（engine/artemis 子模块）的构建接线。
+#
+# 子模块内部按 krkr 的风格收敛为 core/ + environ/（不再自带
+# 顶层 CMakeLists / android / web / cmake / script），构建与平台壳全部由
+# 超工程负责：根 CMakeLists 统合两个引擎，平台壳在 platform/ 下。
+#
+# 目标：
+#   libartemis  — 引擎静态库（core/，C++20）
+#   artemis     — 宿主（桌面/WASM 可执行文件；Android/OHOS 为 .so）
+#   lua51           — vendored Lua 5.1.5
+# ---------------------------------------------------------------------------
+
+set(OA_ROOT ${ARTEMIS_ROOT})
+
+if(NOT EXISTS ${OA_ROOT}/core/runtime/runtime.cpp)
+    message(FATAL_ERROR "artemis 子模块缺失：先执行 git submodule update --init --recursive")
+endif()
+
+# ---------------------------------------------------------------------------
+# Real-asset tests 的包路径（与 engine/artemis/tests/README.md 同一套 OA_* 变量）。
+# 未设置时相关测试自跳（exit 77）。
+# ---------------------------------------------------------------------------
+set(OA_TEST_FPM_PFS "" CACHE FILEPATH "Path to a real Artemis root.pfs for regression tests (or set the OA_TEST_FPM_PFS env var at configure time)")
+if(NOT OA_TEST_FPM_PFS AND DEFINED ENV{OA_TEST_FPM_PFS})
+    set(OA_TEST_FPM_PFS "$ENV{OA_TEST_FPM_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+set(OA_TEST_NEKOMIKO_PFS "" CACHE FILEPATH "Path to the NekoMiko root.pfs (U6b assets; or set the OA_TEST_NEKOMIKO_PFS env var at configure time)")
+if(NOT OA_TEST_NEKOMIKO_PFS AND DEFINED ENV{OA_TEST_NEKOMIKO_PFS})
+    set(OA_TEST_NEKOMIKO_PFS "$ENV{OA_TEST_NEKOMIKO_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+set(OA_TEST_RR_PFS "" CACHE FILEPATH "Path to the 常轨脱离ReReCall root.pfs (rr movie assets; or set the OA_TEST_RR_PFS env var at configure time)")
+if(NOT OA_TEST_RR_PFS AND DEFINED ENV{OA_TEST_RR_PFS})
+    set(OA_TEST_RR_PFS "$ENV{OA_TEST_RR_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+set(OA_TEST_TG3_PFS "" CACHE FILEPATH "Path to the 甜蜜女友3 root.pfs (tg3 emote assets; or set the OA_TEST_TG3_PFS env var at configure time)")
+if(NOT OA_TEST_TG3_PFS AND DEFINED ENV{OA_TEST_TG3_PFS})
+    set(OA_TEST_TG3_PFS "$ENV{OA_TEST_TG3_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+set(OA_TEST_T5_PFS "" CACHE FILEPATH "Path to the B42 (test5) root.pfs (or set the OA_TEST_T5_PFS env var at configure time)")
+if(NOT OA_TEST_T5_PFS AND DEFINED ENV{OA_TEST_T5_PFS})
+    set(OA_TEST_T5_PFS "$ENV{OA_TEST_T5_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+set(OA_TEST_T13_PFS "" CACHE FILEPATH "Path to the test13 (Aiyoku no Eustia) root.pfs (or set the OA_TEST_T13_PFS env var at configure time)")
+if(NOT OA_TEST_T13_PFS AND DEFINED ENV{OA_TEST_T13_PFS})
+    set(OA_TEST_T13_PFS "$ENV{OA_TEST_T13_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+set(OA_BT91_PFS "" CACHE FILEPATH "Path to the BT91 (test4) root.pfs (or set the OA_BT91_PFS env var at configure time)")
+if(NOT OA_BT91_PFS AND DEFINED ENV{OA_BT91_PFS})
+    set(OA_BT91_PFS "$ENV{OA_BT91_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+set(OA_TEST_HCT_PFS "" CACHE FILEPATH "Path to the HCT (test16) root.pfs (or set the OA_TEST_HCT_PFS env var at configure time)")
+if(NOT OA_TEST_HCT_PFS AND DEFINED ENV{OA_TEST_HCT_PFS})
+    set(OA_TEST_HCT_PFS "$ENV{OA_TEST_HCT_PFS}" CACHE FILEPATH "" FORCE)
+endif()
+
+# ---------------------------------------------------------------------------
+# ASan：只插桩 artemis 自己的 TU（vcpkg 依赖保持原样）。
+# ---------------------------------------------------------------------------
+if(OA_ENABLE_ASAN)
+    add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address)
+endif()
+
+# ---------------------------------------------------------------------------
+# libartemis：引擎库
+# ---------------------------------------------------------------------------
+add_library(libartemis STATIC
+    ${OA_ROOT}/core/version.cpp
+    ${OA_ROOT}/core/util/sha1.cpp
+    ${OA_ROOT}/core/util/charset.cpp
+    ${OA_ROOT}/core/fs/project.cpp
+    ${OA_ROOT}/core/fs/vfs.cpp
+    ${OA_ROOT}/core/util/binary_stream.cpp
+    ${OA_ROOT}/core/runtime/runtime.cpp
+    ${OA_ROOT}/core/runtime/runtime_media.cpp
+    ${OA_ROOT}/core/runtime/runtime_save.cpp
+    ${OA_ROOT}/core/runtime/runtime_save_official.cpp
+    ${OA_ROOT}/core/runtime/runtime_lua.cpp
+    ${OA_ROOT}/core/runtime/runtime_lua_io.cpp
+    ${OA_ROOT}/core/runtime/runtime_iet.cpp
+    ${OA_ROOT}/core/render/layer.cpp
+    ${OA_ROOT}/core/render/backend_render.cpp
+    ${OA_ROOT}/core/render/backend_gles.cpp
+    ${OA_ROOT}/core/render/font.cpp
+    ${OA_ROOT}/core/render/render_list.cpp
+    ${OA_ROOT}/core/render/renderer.cpp
+    ${OA_ROOT}/core/render/text.cpp
+    ${OA_ROOT}/core/media/audio.cpp
+    ${OA_ROOT}/core/media/decode_pool.cpp
+    ${OA_ROOT}/core/media/image.cpp
+    ${OA_ROOT}/core/media/video.cpp
+)
+target_include_directories(libartemis PUBLIC ${OA_ROOT} ${OA_ROOT}/environ)
+target_compile_features(libartemis PUBLIC cxx_std_20)
+set_target_properties(libartemis PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_definitions(libartemis PUBLIC _CRT_SECURE_NO_WARNINGS)
+endif()
+
+if(OHOS)
+    # OHOS 没有 SDL3：渲染走 GLES/EGL（nimbus_platform 的 GLSurface），
+    # 依赖由 platform/ohos/build-ohos.ps1 交叉编译到 out/ohos/deps/install/<arch>。
+    set(OHOS_DEPS "${CMAKE_SOURCE_DIR}/out/ohos/deps/install/${OHOS_ARCH}")
+    target_include_directories(libartemis PRIVATE
+        "${OHOS_DEPS}/include"
+        "${OHOS_DEPS}/include/freetype2"
+        "${OHOS_DEPS}/include/opus")
+    file(GLOB _oa_theora_dec "${OHOS_DEPS}/lib/libtheoradec.a")
+    target_link_libraries(libartemis PUBLIC
+        lua51
+        nimbus_emote
+        nimbus_platform
+        ${_oa_theora_dec}
+        "${OHOS_DEPS}/lib/libvorbisfile.a"
+        "${OHOS_DEPS}/lib/libvorbis.a"
+        "${OHOS_DEPS}/lib/libvorbisenc.a"
+        "${OHOS_DEPS}/lib/libogg.a"
+        "${OHOS_DEPS}/lib/libpng16.a"
+        "${OHOS_DEPS}/lib/libz.a"
+        "${OHOS_DEPS}/lib/libfreetype.a"
+        "${OHOS_DEPS}/lib/libjpeg.a"
+        "${OHOS_DEPS}/lib/libavformat.a"
+        "${OHOS_DEPS}/lib/libavcodec.a"
+        "${OHOS_DEPS}/lib/libswresample.a"
+        "${OHOS_DEPS}/lib/libswscale.a"
+        "${OHOS_DEPS}/lib/libavutil.a")
+    target_compile_definitions(libartemis PUBLIC OA_HAVE_FFMPEG=1)
+    message(STATUS "artemis: OHOS native backend (GLES/EGL + OHAudio, FFmpeg video ENABLED)")
+else()
+    find_package(SDL3 CONFIG REQUIRED)
+    find_package(Vorbis CONFIG REQUIRED)
+    find_package(unofficial-theora CONFIG REQUIRED)
+    find_package(PNG CONFIG REQUIRED)
+    find_package(Freetype CONFIG REQUIRED)
+    find_package(JPEG REQUIRED)
+    find_package(ZLIB CONFIG REQUIRED)
+    target_link_libraries(libartemis PUBLIC
+        SDL3::SDL3
+        lua51
+        nimbus_emote # 共享 E-mote 核心（engine/common/emote）
+        nimbus_platform # 共享文件层/原生对话框（engine/common/platform）
+        Vorbis::vorbisfile
+        unofficial::theora::theora
+        PNG::PNG
+        Freetype::Freetype
+        JPEG::JPEG
+        ZLIB::ZLIB)
+
+    # 可选 FFmpeg 视频后端（WMV/ASF 等容器）。
+    find_package(FFMPEG QUIET)
+    if(FFMPEG_FOUND)
+        target_compile_definitions(libartemis PUBLIC OA_HAVE_FFMPEG=1)
+        target_include_directories(libartemis SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
+        target_link_directories(libartemis PRIVATE ${FFMPEG_LIBRARY_DIRS})
+        nimbus_link_ffmpeg(libartemis)
+        message(STATUS "artemis: FFmpeg video backend ENABLED (${FFMPEG_LIBRARIES})")
+    else()
+        message(STATUS "artemis: FFmpeg video backend DISABLED (not installed) — Ogg/Theora only")
+    endif()
+endif()
+
+if(MSVC)
+    target_compile_options(libartemis PRIVATE /W4)
+else()
+    target_compile_options(libartemis PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# libFuzzer 覆盖率必须覆盖整个库，否则引导信号只剩目标那几十个 PC。
+if(OA_ENABLE_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(libartemis PRIVATE -fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp)
+endif()
+
+# ---------------------------------------------------------------------------
+# vendored Lua 5.1.5
+# ---------------------------------------------------------------------------
+set(LUA51_SRC_DIR ${OA_ROOT}/third_party/lua-5.1.5/src)
+add_library(lua51 STATIC
+    ${LUA51_SRC_DIR}/lapi.c
+    ${LUA51_SRC_DIR}/lauxlib.c
+    ${LUA51_SRC_DIR}/lbaselib.c
+    ${LUA51_SRC_DIR}/lcode.c
+    ${LUA51_SRC_DIR}/ldblib.c
+    ${LUA51_SRC_DIR}/ldebug.c
+    ${LUA51_SRC_DIR}/ldo.c
+    ${LUA51_SRC_DIR}/ldump.c
+    ${LUA51_SRC_DIR}/lfunc.c
+    ${LUA51_SRC_DIR}/lgc.c
+    ${LUA51_SRC_DIR}/linit.c
+    ${LUA51_SRC_DIR}/liolib.c
+    ${LUA51_SRC_DIR}/llex.c
+    ${LUA51_SRC_DIR}/lmathlib.c
+    ${LUA51_SRC_DIR}/lmem.c
+    ${LUA51_SRC_DIR}/loadlib.c
+    ${LUA51_SRC_DIR}/lobject.c
+    ${LUA51_SRC_DIR}/lopcodes.c
+    ${LUA51_SRC_DIR}/loslib.c
+    ${LUA51_SRC_DIR}/lparser.c
+    ${LUA51_SRC_DIR}/lstate.c
+    ${LUA51_SRC_DIR}/lstring.c
+    ${LUA51_SRC_DIR}/lstrlib.c
+    ${LUA51_SRC_DIR}/ltable.c
+    ${LUA51_SRC_DIR}/ltablib.c
+    ${LUA51_SRC_DIR}/ltm.c
+    ${LUA51_SRC_DIR}/lundump.c
+    ${LUA51_SRC_DIR}/lvm.c
+    ${LUA51_SRC_DIR}/lzio.c
+    ${LUA51_SRC_DIR}/print.c
+)
+target_include_directories(lua51 PUBLIC ${LUA51_SRC_DIR})
+target_compile_options(lua51 PRIVATE -w)
+if(NOT MSVC)
+    target_compile_options(lua51 PRIVATE -fPIC)
+endif()
+
+# ---------------------------------------------------------------------------
+# 宿主：App 适配与公共 SDL3 入口宏都在 libartemis 的 runtime.cpp；
+# 桌面/WASM/Android 只建空宿主目标（无引擎源码），iOS 直接链 libartemis。
+# ---------------------------------------------------------------------------
+if(OHOS)
+    add_library(artemis SHARED ${NIMBUS_OHOS_ENTRY_SRC})
+    target_compile_definitions(artemis PRIVATE
+        NIMBUS_OHOS_MODULE=artemis
+        NIMBUS_ADAPTER_FN=nimbus_artemis_adapter)
+    target_link_libraries(artemis PRIVATE nimbus_platform libartemis ace_napi.z)
+    set_target_properties(artemis PROPERTIES OUTPUT_NAME "artemis")
+elseif(IOS)
+    # 无独立宿主目标（UIKit 壳链接 libartemis）
+elseif(ANDROID)
+    add_library(artemis SHARED ${NIMBUS_SDL_ENTRY_SRC})
+    target_compile_definitions(artemis PRIVATE NIMBUS_ADAPTER_FN=nimbus_artemis_adapter)
+    target_link_libraries(artemis PRIVATE libartemis SDL3::SDL3)
+    set_target_properties(artemis PROPERTIES OUTPUT_NAME "artemis")
+else()
+    add_executable(artemis ${NIMBUS_SDL_ENTRY_SRC})
+    target_compile_definitions(artemis PRIVATE NIMBUS_ADAPTER_FN=nimbus_artemis_adapter)
+    target_link_libraries(artemis PRIVATE libartemis SDL3::SDL3)
+endif()
+if(NOT IOS)
+    set_target_properties(artemis PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+endif()
+
+if(EMSCRIPTEN)
+    # 统一 Web 启动器：本目标只产出 wasm/js 模块，页面由 platform/emscripten/index.html 提供。
+    set_target_properties(artemis PROPERTIES
+        SUFFIX ".js"
+        OUTPUT_NAME "index"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/web/$<CONFIG>/engines/artemis")
+    target_link_options(artemis PRIVATE
+        -lidbfs.js
+        -sFORCE_FILESYSTEM=1
+        -sALLOW_MEMORY_GROWTH=1
+        -sNO_EXIT_RUNTIME=1
+        -sINVOKE_RUN=0
+        -sMODULARIZE=1
+        -sEXPORT_NAME=NimbusArtemis
+        -sSTACK_SIZE=4MB
+        -sASYNCIFY
+        -sASYNCIFY_STACK_SIZE=4194304
+        -sEXPORTED_RUNTIME_METHODS=FS,callMain,ccall,cwrap,UTF8ToString)
+    target_compile_options(artemis PRIVATE -fexceptions)
+    target_link_options(artemis PRIVATE -fexceptions -sDISABLE_EXCEPTION_CATCHING=0)
+    target_link_options(artemis PRIVATE -sPTHREAD_POOL_SIZE=6)
+elseif(ANDROID)
+    target_link_libraries(artemis PRIVATE EGL GLESv3)
+    target_link_options(artemis PRIVATE $<$<CONFIG:Release>:-s>)
+endif()
+
+if(NOT IOS)
+    if(MSVC)
+        target_compile_options(artemis PRIVATE /W4)
+    else()
+        target_compile_options(artemis PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# 工具（仅桌面）
+# ---------------------------------------------------------------------------
+if(OA_BUILD_TOOLS AND NOT ANDROID AND NOT EMSCRIPTEN AND NOT OHOS AND NOT IOS)
+    add_subdirectory(${ARTEMIS_DIR}/tools ${CMAKE_BINARY_DIR}/artemis-tools)
+endif()
+
+# ---------------------------------------------------------------------------
+# 单元测试 / 真包测试（仅桌面）
+# ---------------------------------------------------------------------------
+if(OA_ENABLE_TESTS AND NOT ANDROID AND NOT EMSCRIPTEN AND NOT OHOS AND NOT IOS)
+    enable_testing()
+    add_subdirectory(${ARTEMIS_DIR}/tests ${CMAKE_BINARY_DIR}/artemis-tests)
+endif()
+
+# ---------------------------------------------------------------------------
+# 模糊测试（仅桌面；独立开关，通常不和全量单测一起开）
+# ---------------------------------------------------------------------------
+if(OA_ENABLE_FUZZ AND NOT ANDROID AND NOT EMSCRIPTEN AND NOT OHOS AND NOT IOS)
+    set(OA_FUZZ_LIBFUZZER_OK OFF)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(OA_FUZZ_LIBFUZZER_RUNTIME "" CACHE FILEPATH
+            "libFuzzer runtime archive (empty = auto-detect from clang -print-resource-dir)")
+        if(NOT OA_FUZZ_LIBFUZZER_RUNTIME)
+            execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir
+                            OUTPUT_VARIABLE _oa_clang_rt
+                            OUTPUT_STRIP_TRAILING_WHITESPACE
+                            RESULT_VARIABLE _oa_clang_rt_rc)
+            if(_oa_clang_rt_rc EQUAL 0)
+                if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+                    set(_oa_fuzzer_arch x86_64)
+                else()
+                    set(_oa_fuzzer_arch i386)
+                endif()
+                foreach(_pat
+                        "${_oa_clang_rt}/lib/windows/libclang_rt.fuzzer-${_oa_fuzzer_arch}.a"
+                        "${_oa_clang_rt}/lib/windows/libclang_rt.fuzzer-*.a"
+                        "${_oa_clang_rt}/lib/*/libclang_rt.fuzzer-*.a")
+                    if(OA_FUZZ_LIBFUZZER_RUNTIME)
+                        break()
+                    endif()
+                    file(GLOB _oa_hit "${_pat}")
+                    if(_oa_hit)
+                        list(GET _oa_hit 0 OA_FUZZ_LIBFUZZER_RUNTIME)
+                    endif()
+                endforeach()
+            endif()
+        endif()
+        if(OA_FUZZ_LIBFUZZER_RUNTIME AND EXISTS "${OA_FUZZ_LIBFUZZER_RUNTIME}")
+            set(OA_FUZZ_LIBFUZZER_OK ON)
+            message(STATUS "artemis: fuzz targets = libFuzzer (${OA_FUZZ_LIBFUZZER_RUNTIME})")
+        else()
+            message(STATUS "artemis: fuzz targets = brute mode (no libFuzzer runtime)")
+        endif()
+    endif()
+    # 测试树在 engine/artemis/tests（与第 258 行的 ${ARTEMIS_DIR}/tests 同源）；
+    # OA_ROOT 指向 src/，早先这里写成 ${OA_ROOT}/tests/fuzz 在目录重构后就断了。
+    add_subdirectory(${ARTEMIS_DIR}/tests/fuzz ${CMAKE_BINARY_DIR}/artemis-fuzz)
+endif()

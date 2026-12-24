@@ -1,0 +1,13 @@
+{
+  "license": "",
+  "author": "",
+  "name": "entry",
+  "description": "",
+  "main": "",
+  "version": "0.1.0",
+  "dependencies": {
+    "@types/libkrkr.so": "file:./src/main/cpp/types/libkrkr",
+    "@types/libartemis.so": "file:./src/main/cpp/types/libartemis",
+    "@types/libonscripter.so": "file:./src/main/cpp/types/libonscripter"
+  }
+}
