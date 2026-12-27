@@ -264,28 +264,23 @@ tjs_int TJS_stricmp(const tjs_char* s1, const tjs_char* s2)
 
 void TJS_strcpy_maxlen(tjs_char* d, const tjs_char* s, size_t len)
 {
-    while (len > 0 && *s)
-    {
-        *(d++) = *s++;
-        len--;
-    }
-    *d = 0;
+    size_t l = strlen(s);
+    if (l > len)
+        l = len;
+    if (l)
+        memmove(d, s, l * sizeof(tjs_char));
+    d[l] = 0;
 }
 
 void TJS_strcpy(tjs_char* d, const tjs_char* s)
 {
-    tjs_char ch;
-    while ((ch = *s) != 0)
-        *(d++) = ch, s++;
-    *d = 0;
+    size_t len = strlen(s);
+    memmove(d, s, (len + 1) * sizeof(tjs_char));
 }
 
 size_t TJS_strlen(const tjs_char* d)
 {
-    const tjs_char* p = d;
-    while (*d)
-        d++;
-    return d - p;
+    return strlen(d);
 }
 
 tjs_int TJS_sprintf(tjs_char* s, const tjs_char* format, ...)

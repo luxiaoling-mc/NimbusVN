@@ -75,8 +75,6 @@ public:
 
     void SetString(const tjs_char* ref, tjs_int maxlen = -1)
     {
-        if (LongString)
-            TJSVS_free(LongString), LongString = NULL;
         tjs_int len;
         if (maxlen != -1)
             len = TJSGetShorterStrLen(ref, maxlen);
@@ -86,12 +84,22 @@ public:
         Length = len;
         if (len > TJS_VS_SHORT_LEN)
         {
-            LongString = TJSVS_malloc(len + 1);
-            TJS_strcpy_maxlen(LongString, ref, len);
+            // keep / grow the long buffer instead of freeing and reallocating
+            if (LongString)
+                LongString = TJSVS_realloc(LongString, (tjs_uint)len + 1);
+            else
+                LongString = TJSVS_malloc((tjs_uint)len + 1);
+            if (len > 0)
+                memmove(LongString, ref, (size_t)len * sizeof(tjs_char));
+            LongString[len] = 0;
         }
         else
         {
-            TJS_strcpy_maxlen(ShortString, ref, len);
+            if (LongString)
+                TJSVS_free(LongString), LongString = NULL;
+            if (len > 0)
+                memmove(ShortString, ref, (size_t)len * sizeof(tjs_char));
+            ShortString[len] = 0;
         }
     }
 
@@ -168,7 +176,9 @@ public:
         {
             // still long string
             LongString = TJSVS_realloc(LongString, newlen + 1);
-            TJS_strcpy(LongString + orglen, str);
+            if (applen > 0)
+                memcpy(LongString + orglen, str, (size_t)applen * sizeof(tjs_char));
+            LongString[newlen] = 0;
             return;
         }
         else
@@ -176,13 +186,18 @@ public:
             if (newlen <= TJS_VS_SHORT_LEN)
             {
                 // still short string
-                TJS_strcpy(ShortString + orglen, str);
+                if (applen > 0)
+                    memcpy(ShortString + orglen, str, (size_t)applen * sizeof(tjs_char));
+                ShortString[newlen] = 0;
                 return;
             }
             // becomes a long string
             tjs_char* newbuf = TJSVS_malloc(newlen + 1);
-            TJS_strcpy(newbuf, ShortString);
-            TJS_strcpy(newbuf + orglen, str);
+            if (orglen > 0)
+                memcpy(newbuf, ShortString, (size_t)orglen * sizeof(tjs_char));
+            if (applen > 0)
+                memcpy(newbuf + orglen, str, (size_t)applen * sizeof(tjs_char));
+            newbuf[newlen] = 0;
             LongString = newbuf;
             return;
         }
@@ -224,6 +239,11 @@ public:
 
 //---------------------------------------------------------------------------
 extern tTJSVariantString* TJSAllocVariantString(const tjs_char* ref1, const tjs_char* ref2);
+// Builds a new independent string containing `a` followed by `b`, copying each
+// operand (whose lengths are already known) exactly once. Either operand may
+// be null (treated as empty); returns null when both are empty.
+extern tTJSVariantString* TJSAllocConcatVariantString(const tTJSVariantString* a,
+                                                      const tTJSVariantString* b);
 extern tTJSVariantString* TJSAllocVariantString(const tjs_char* ref, tjs_int n);
 extern tTJSVariantString* TJSAllocVariantString(const tjs_char* ref);
 extern tTJSVariantString* TJSAllocVariantString(const tjs_uint8** src);

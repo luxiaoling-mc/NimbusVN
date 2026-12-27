@@ -156,6 +156,9 @@ public:
     tTJSArrayObject();
     ~tTJSArrayObject();
 
+    // Number of references currently held to this object (1 = creator only).
+    tjs_uint GetRefCountForReuse() { return GetRefCount(); }
+
 protected:
     void Finalize(); // Finalize override
 

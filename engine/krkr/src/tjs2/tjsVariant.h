@@ -1184,8 +1184,7 @@ public:
             tTJSVariantString *s1, *s2;
             s1 = AsString();
             s2 = rhs.AsString();
-            val.String = TJSAllocVariantString(s1 ? (const tjs_char*)(*s1) : NULL,
-                                               s2 ? (const tjs_char*)(*s2) : NULL);
+            val.String = TJSAllocConcatVariantString(s1, s2);
             if (s1)
                 s1->Release();
             if (s2)

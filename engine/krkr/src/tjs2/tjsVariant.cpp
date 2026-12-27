@@ -1186,17 +1186,26 @@ void tTJSVariant::operator+=(const tTJSVariant& rhs)
         if (vt == tvtString && rhs.vt == tvtString)
         {
             // both are string
-
-            // independ string
-            if (String && String->GetRefCount() != 0)
+            if (!rhs.String)
+                return; // appending an empty string changes nothing
+            if (!String)
             {
-                // sever dependency
-                tTJSVariantString* orgstr = String;
-                String = TJSAllocVariantString(String ? (const tjs_char*)(*String) : NULL);
-                orgstr->Release();
+                // empty + b
+                String = TJSAllocConcatVariantString(NULL, rhs.String);
+                return;
             }
-
-            // append
+            if (String->GetRefCount() != 0)
+            {
+                // shared: build the result in a fresh independent string with
+                // a single allocation and copy, then drop our reference to the
+                // old string (original severed the sharing by cloning first and
+                // appended in a second pass)
+                tTJSVariantString* orgstr = String;
+                String = TJSAllocConcatVariantString(orgstr, rhs.String);
+                orgstr->Release();
+                return;
+            }
+            // uniquely owned: append in place
             String = TJSAppendVariantString(String, rhs.String);
             return;
         }
@@ -1206,8 +1215,7 @@ void tTJSVariant::operator+=(const tTJSVariant& rhs)
         tTJSVariantString *s1, *s2;
         s1 = AsString();
         s2 = rhs.AsString();
-        val.String = TJSAllocVariantString(s1 ? (const tjs_char*)(*s1) : NULL,
-                                           s2 ? (const tjs_char*)(*s2) : NULL);
+        val.String = TJSAllocConcatVariantString(s1, s2);
         if (s1)
             s1->Release();
         if (s2)

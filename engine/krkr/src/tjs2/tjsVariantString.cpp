@@ -40,15 +40,10 @@ void TJSThrowNarrowToWideConversionError()
 tjs_int TJSGetShorterStrLen(const tjs_char* str, tjs_int max)
 {
     // select shorter length over strlen(str) and max
-    if (!str)
+    if (!str || max <= 0)
         return 0;
-    const tjs_char* p = str;
-    while (max > 0 && *p)
-    {
-        p++;
-        max--;
-    }
-    return (tjs_int)(p - str);
+    size_t l = strlen(str);
+    return l < (size_t)max ? (tjs_int)l : max;
 }
 //---------------------------------------------------------------------------
 
@@ -581,19 +576,54 @@ tTJSVariantString* TJSAllocVariantString(const tjs_char* ref1, const tjs_char* r
     if (len1 + len2 > TJS_VS_SHORT_LEN)
     {
         ret->LongString = TJSVS_malloc((tjs_uint)(len1 + len2 + 1));
-        if (ref1)
-            TJS_strcpy(ret->LongString, ref1);
-        if (ref2)
-            TJS_strcpy(ret->LongString + len1, ref2);
+        if (len1 > 0)
+            memcpy(ret->LongString, ref1, (size_t)len1 * sizeof(tjs_char));
+        if (len2 > 0)
+            memcpy(ret->LongString + len1, ref2, (size_t)len2 * sizeof(tjs_char));
+        ret->LongString[len1 + len2] = 0;
     }
     else
     {
-        if (ref1)
-            TJS_strcpy(ret->ShortString, ref1);
-        if (ref2)
-            TJS_strcpy(ret->ShortString + len1, ref2);
+        if (len1 > 0)
+            memcpy(ret->ShortString, ref1, (size_t)len1 * sizeof(tjs_char));
+        if (len2 > 0)
+            memcpy(ret->ShortString + len1, ref2, (size_t)len2 * sizeof(tjs_char));
+        ret->ShortString[len1 + len2] = 0;
     }
     ret->Length = (tjs_int)(len1 + len2);
+    return ret;
+}
+//---------------------------------------------------------------------------
+tTJSVariantString* TJSAllocConcatVariantString(const tTJSVariantString* a,
+                                               const tTJSVariantString* b)
+{
+    const tjs_char* pa = a ? a->operator const tjs_char*() : NULL;
+    const tjs_char* pb = b ? b->operator const tjs_char*() : NULL;
+    tjs_int len1 = pa ? a->GetLength() : 0;
+    tjs_int len2 = pb ? b->GetLength() : 0;
+    tjs_int total = len1 + len2;
+    if (total <= 0)
+        return NULL;
+
+    tTJSVariantString* ret = TJSAllocStringHeap();
+    if (total > TJS_VS_SHORT_LEN)
+    {
+        ret->LongString = TJSVS_malloc((tjs_uint)total + 1);
+        if (len1 > 0)
+            memcpy(ret->LongString, pa, (size_t)len1 * sizeof(tjs_char));
+        if (len2 > 0)
+            memcpy(ret->LongString + len1, pb, (size_t)len2 * sizeof(tjs_char));
+        ret->LongString[total] = 0;
+    }
+    else
+    {
+        if (len1 > 0)
+            memcpy(ret->ShortString, pa, (size_t)len1 * sizeof(tjs_char));
+        if (len2 > 0)
+            memcpy(ret->ShortString + len1, pb, (size_t)len2 * sizeof(tjs_char));
+        ret->ShortString[total] = 0;
+    }
+    ret->Length = total;
     return ret;
 }
 //---------------------------------------------------------------------------

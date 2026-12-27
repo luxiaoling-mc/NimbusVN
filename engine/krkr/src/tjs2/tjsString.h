@@ -302,6 +302,41 @@ public:
         return Ptr->operator const tjs_char*()[i];
     }
 
+    void Assign(const tjs_char* str, tjs_int n)
+    {
+        // Replaces the content with the first n characters of str. When this
+        // string still owns its variant string cell exclusively, the cell (and
+        // its buffer) is reused instead of allocating a new one and freeing the
+        // old one. Observable content is identical to assignment of
+        // tTJSString(str, n).
+        if (!str || n <= 0)
+        {
+            Clear();
+            return;
+        }
+        tjs_int len = TJSGetShorterStrLen(str, n);
+        if (len <= 0)
+        {
+            Clear();
+            return;
+        }
+        if (Ptr && Ptr->GetRefCount() == 0)
+        {
+            // make sure str does not point into our own buffer: SetString may
+            // reallocate it while copying
+            const tjs_char* own = Ptr->operator const tjs_char*();
+            if (!(str >= own && str < own + Ptr->GetLength()))
+            {
+                Ptr->SetString(str, len);
+                return;
+            }
+        }
+        tTJSVariantString* newstr = TJSAllocVariantString(str, len);
+        if (Ptr)
+            Ptr->Release();
+        Ptr = newstr;
+    }
+
     void Clear()
     {
         if (Ptr)

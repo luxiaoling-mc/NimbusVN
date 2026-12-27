@@ -25,7 +25,10 @@ class tTJSNI_RegExp : public tTJSNativeInstance
 {
 public:
     regex_t* RegEx;
-    // OnigRegion* Region;
+    // Reusable scratch region for test/exec/match. OnigRegion keeps its
+    // internal arrays across onig_region_clear(), so the per-call allocation
+    // of onig_region_new()/onig_region_free() is avoided.
+    OnigRegion* Region;
     tjs_uint32 Flags;
     tjs_uint Start;
     tTJSVariant Array;

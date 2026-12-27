@@ -204,6 +204,7 @@ void TJSReleaseRegex()
 tTJSNI_RegExp::tTJSNI_RegExp() : RegEx(NULL)
 {
     // C++constructor
+    Region = onig_region_new();
     Flags = TJSRegExpFlagToValue(0, 0);
     Start = 0;
     Index = 0;
@@ -216,6 +217,11 @@ tTJSNI_RegExp::~tTJSNI_RegExp()
     {
         onig_free(RegEx);
         RegEx = NULL;
+    }
+    if (Region)
+    {
+        onig_region_free(Region, 1);
+        Region = NULL;
     }
 }
 //---------------------------------------------------------------------------
@@ -372,9 +378,9 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ test)
         return TJS_E_BADPARAMCOUNT;
 
     ttstr target(*param[0]);
-    OnigRegion* region = onig_region_new();
+    OnigRegion* region = _this->Region;
+    onig_region_clear(region);
     bool matched = tTJSNC_RegExp::Exec(region, target, _this);
-    onig_region_free(region, 1);
 
     *(GetLastRegExp()) = tTJSVariant(objthis, objthis);
 
@@ -405,10 +411,10 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ match)
     if (result)
     {
         ttstr target(*param[0]);
-        OnigRegion* region = onig_region_new();
+        OnigRegion* region = _this->Region;
+        onig_region_clear(region);
         bool matched = tTJSNC_RegExp::Match(region, target, _this);
         iTJSDispatch2* array = tTJSNC_RegExp::GetResultArray(matched, target, _this, region);
-        onig_region_free(region, 1);
         *result = tTJSVariant(array, array);
         array->Release();
     }
@@ -435,9 +441,9 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ exec)
         return TJS_E_BADPARAMCOUNT;
 
     ttstr target(*param[0]);
-    OnigRegion* region = onig_region_new();
+    OnigRegion* region = _this->Region;
+    onig_region_clear(region);
     tTJSNC_RegExp::Exec(region, target, _this);
-    onig_region_free(region, 1);
 
     *(GetLastRegExp()) = tTJSVariant(objthis, objthis);
 
@@ -706,12 +712,52 @@ bool tTJSNC_RegExp::Match(OnigRegion* region, const ttstr& target, tTJSNI_RegExp
     return r >= 0;
 }
 //---------------------------------------------------------------------------
+static void FillResultArray(iTJSDispatch2* array,
+                            bool matched,
+                            const tjs_char* target,
+                            const OnigRegion* region);
+
 bool tTJSNC_RegExp::Exec(OnigRegion* region, const ttstr& target, tTJSNI_RegExp* _this)
 {
     bool matched = tTJSNC_RegExp::Match(region, target, _this);
-    iTJSDispatch2* array =
-        tTJSNC_RegExp::GetResultArray(matched, target.c_str() + _this->Start, _this, region);
-    _this->Array = tTJSVariant(array, array);
+
+    // Build the result array eagerly. If the previously stored result array is
+    // not referenced anywhere else (only _this->Array holds it), recycle that
+    // object instance instead of creating and registering a fresh array.
+    iTJSDispatch2* array = NULL;
+    if (_this->Array.Type() == tvtObject)
+    {
+        iTJSDispatch2* obj = _this->Array.AsObjectNoAddRef();
+        iTJSDispatch2* objthis = _this->Array.AsObjectThisNoAddRef();
+        if (obj && obj == objthis)
+        {
+            tTJSArrayObject* aobj = static_cast<tTJSArrayObject*>(obj);
+            if (aobj->GetRefCountForReuse() == 2) // Object + ObjThis inside Array
+            {
+                tTJSArrayNI* ni = NULL;
+                if (TJS_SUCCEEDED(obj->NativeInstanceSupport(
+                        TJS_NIS_GETINSTANCE, TJSGetArrayClassID(),
+                        (iTJSNativeInstance**)&ni)))
+                {
+                    aobj->Clear(ni);
+                    obj->AddRef();
+                    array = obj;
+                }
+            }
+        }
+    }
+    if (!array)
+        array = TJSCreateArrayObject();
+    try
+    {
+        FillResultArray(array, matched, target.c_str() + _this->Start, region);
+        _this->Array = tTJSVariant(array, array);
+    }
+    catch (...)
+    {
+        array->Release();
+        throw;
+    }
     array->Release();
 
     _this->Input = target;
@@ -719,13 +765,15 @@ bool tTJSNC_RegExp::Exec(OnigRegion* region, const ttstr& target, tTJSNI_RegExp*
     {
         _this->Index = _this->Start;
         _this->LastIndex = _this->Start;
-        _this->LastMatch = ttstr();
-        _this->LastParen = ttstr();
-        _this->LeftContext = ttstr(target, _this->Start);
+        _this->LastMatch.Clear();
+        _this->LastParen.Clear();
+        _this->LeftContext.Assign(target.c_str(), (tjs_int)_this->Start);
     }
     else
     {
         int num_regs = region->num_regs;
+        const tjs_char* tstr = target.c_str();
+        tjs_uint targlen = (tjs_uint)target.GetLen();
         _this->Index = _this->Start + region->beg[0];
         int lastindex = 0;
         for (int i = 0; i < num_regs; i++)
@@ -736,13 +784,23 @@ bool tTJSNC_RegExp::Exec(OnigRegion* region, const ttstr& target, tTJSNI_RegExp*
             }
         }
         _this->LastIndex = _this->Start + lastindex / sizeof(tjs_char);
-        _this->LastMatch = ttstr(target.c_str() + (region->beg[0] / sizeof(tjs_char)),
-                                 (region->end[0] - region->beg[0]) / sizeof(tjs_char));
+        int b0 = region->beg[0], e0 = region->end[0];
+        if (b0 >= 0 && e0 > b0)
+            _this->LastMatch.Assign(tstr + b0, e0 - b0);
+        else
+            _this->LastMatch.Clear();
         tjs_uint last = num_regs - 1;
-        _this->LastParen = ttstr(target.c_str() + (region->beg[last] / sizeof(tjs_char)),
-                                 (region->end[last] - region->beg[last]) / sizeof(tjs_char));
-        _this->LeftContext = ttstr(target, _this->Start + (region->beg[0]) / sizeof(tjs_char));
-        _this->RightContext = ttstr(target.c_str() + _this->LastIndex);
+        int bl = region->beg[last], el = region->end[last];
+        if (bl >= 0 && el > bl)
+            _this->LastParen.Assign(tstr + bl, el - bl);
+        else
+            _this->LastParen.Clear();
+        tjs_int leftlen = (tjs_int)_this->Start + b0 / (tjs_int)sizeof(tjs_char);
+        _this->LeftContext.Assign(tstr, leftlen);
+        tjs_uint rightstart = _this->LastIndex;
+        if (rightstart > targlen)
+            rightstart = targlen;
+        _this->RightContext.Assign(tstr + rightstart, (tjs_int)(targlen - rightstart));
         if (_this->Flags & globalsearch)
         {
             // global search flag changes the next search starting position.
@@ -753,12 +811,11 @@ bool tTJSNC_RegExp::Exec(OnigRegion* region, const ttstr& target, tTJSNI_RegExp*
     return matched;
 }
 //---------------------------------------------------------------------------
-iTJSDispatch2* tTJSNC_RegExp::GetResultArray(bool matched,
-                                             const tjs_char* target,
-                                             tTJSNI_RegExp* _this,
-                                             const OnigRegion* region)
+static void FillResultArray(iTJSDispatch2* array,
+                            bool matched,
+                            const tjs_char* target,
+                            const OnigRegion* region)
 {
-    iTJSDispatch2* array = TJSCreateArrayObject();
     if (matched)
     {
         // if(_this->RegEx->.empty()) {
@@ -770,22 +827,31 @@ iTJSDispatch2* tTJSNC_RegExp::GetResultArray(bool matched,
         else
         {
             tjs_uint size = region->num_regs;
-            try
+            for (tjs_uint i = 0; i < size; i++)
             {
-                for (tjs_uint i = 0; i < size; i++)
-                {
-                    tTJSVariant val;
-                    val = ttstr(target + (region->beg[i] / sizeof(tjs_char)),
-                                (region->end[i] - region->beg[i]) / sizeof(tjs_char));
-                    array->PropSetByNum(TJS_MEMBERENSURE | TJS_IGNOREPROP, i, &val, array);
-                }
-            }
-            catch (...)
-            {
-                array->Release();
-                throw;
+                tTJSVariant val;
+                val = ttstr(target + (region->beg[i] / sizeof(tjs_char)),
+                            (region->end[i] - region->beg[i]) / sizeof(tjs_char));
+                array->PropSetByNum(TJS_MEMBERENSURE | TJS_IGNOREPROP, i, &val, array);
             }
         }
+    }
+}
+//---------------------------------------------------------------------------
+iTJSDispatch2* tTJSNC_RegExp::GetResultArray(bool matched,
+                                             const tjs_char* target,
+                                             tTJSNI_RegExp* _this,
+                                             const OnigRegion* region)
+{
+    iTJSDispatch2* array = TJSCreateArrayObject();
+    try
+    {
+        FillResultArray(array, matched, target, region);
+    }
+    catch (...)
+    {
+        array->Release();
+        throw;
     }
     return array;
 }
