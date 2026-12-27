@@ -10,154 +10,13 @@
 #include "TVPStorage.h"
 #include "Platform.h"
 #include "platform/Dialog.h"
+#include <cmath>
+#include <cstring>
 
 // 速度慢到不能接受
 namespace TVPImageUtils {
 
-// ======================================================================
-// Bilinear resize for RGBA (32-bit) images
-// Falls back to simple 2x averaging when dst is half of src
-// ======================================================================
-inline uint8_t* BilinearResizeRGBA(
-    const uint8_t* src, int srcW, int srcH, int srcPitch,
-    int dstW, int dstH, int& dstPitch)
-{
-    dstPitch = (dstW * 4 + 7) & ~7;
-    uint8_t* dst = new uint8_t[dstPitch * dstH];
-    if (!dst) return nullptr;
-
-    // If destination is exactly half in both directions, use fast 2x2 averaging
-    if (dstW == (srcW + 1) / 2 && dstH == (srcH + 1) / 2)
-    {
-        // Use existing TVPShrinkXYBy2 logic directly
-        for (int y = 0; y < dstH; ++y)
-        {
-            const uint8_t* sline = src + (y * 2) * srcPitch;
-            const uint8_t* sline2 = sline + srcPitch;
-            uint8_t* dline = dst + y * dstPitch;
-            int x = 0;
-            for (; x < dstW - 1; ++x)
-            {
-                for (int c = 0; c < 4; ++c)
-                {
-                    *dline++ = (uint8_t)((sline[c] + sline[c + 4] + sline2[c] + sline2[c + 4] + 2) >> 2);
-                }
-                sline += 8;
-                sline2 += 8;
-            }
-            if (x < dstW && (srcW & 1))
-            {
-                for (int c = 0; c < 4; ++c)
-                {
-                    *dline++ = (uint8_t)((sline[c] + sline2[c] + 1) >> 1);
-                }
-            }
-        }
-        return dst;
-    }
-
-    // General bilinear interpolation
-    for (int y = 0; y < dstH; ++y)
-    {
-        float srcYf = (float)y * srcH / dstH;
-        int srcYi = (int)srcYf;
-        if (srcYi >= srcH - 1) srcYi = srcH - 2;
-        float fy = srcYf - srcYi;
-        float ify = 1.0f - fy;
-
-        const uint8_t* srow0 = src + srcYi * srcPitch;
-        const uint8_t* srow1 = srow0 + srcPitch;
-        uint8_t* dline = dst + y * dstPitch;
-
-        for (int x = 0; x < dstW; ++x)
-        {
-            float srcXf = (float)x * srcW / dstW;
-            int srcXi = (int)srcXf;
-            if (srcXi >= srcW - 1) srcXi = srcW - 2;
-            float fx = srcXf - srcXi;
-            float ifx = 1.0f - fx;
-
-            for (int c = 0; c < 4; ++c)
-            {
-                float v = ifx * ify * srow0[srcXi * 4 + c]
-                        + fx  * ify * srow0[(srcXi + 1) * 4 + c]
-                        + ifx * fy  * srow1[srcXi * 4 + c]
-                        + fx  * fy  * srow1[(srcXi + 1) * 4 + c];
-                *dline++ = (uint8_t)(v + 0.5f);
-            }
-        }
-    }
-    return dst;
-}
-
-// ======================================================================
-// Bilinear resize for 8-bit images
-// ======================================================================
-inline uint8_t* BilinearResize8(
-    const uint8_t* src, int srcW, int srcH, int srcPitch,
-    int dstW, int dstH, int& dstPitch)
-{
-    dstPitch = (dstW + 7) & ~7;
-    uint8_t* dst = new uint8_t[dstPitch * dstH];
-    if (!dst) return nullptr;
-
-    // Fast 2x2 averaging for half-size
-    if (dstW == (srcW + 1) / 2 && dstH == (srcH + 1) / 2)
-    {
-        for (int y = 0; y < dstH; ++y)
-        {
-            const uint8_t* sline = src + (y * 2) * srcPitch;
-            const uint8_t* sline2 = sline + srcPitch;
-            uint8_t* dline = dst + y * dstPitch;
-            int x = 0;
-            for (; x < dstW - 1; ++x)
-            {
-                *dline++ = (uint8_t)((sline[0] + sline[1] + sline2[0] + sline2[1] + 2) >> 2);
-                sline += 2;
-                sline2 += 2;
-            }
-            if (x < dstW && (srcW & 1))
-            {
-                *dline++ = (uint8_t)((sline[0] + sline2[0] + 1) >> 1);
-            }
-        }
-        return dst;
-    }
-
-    // General bilinear interpolation
-    for (int y = 0; y < dstH; ++y)
-    {
-        float srcYf = (float)y * srcH / dstH;
-        int srcYi = (int)srcYf;
-        if (srcYi >= srcH - 1) srcYi = srcH - 2;
-        float fy = srcYf - srcYi;
-        float ify = 1.0f - fy;
-
-        const uint8_t* srow0 = src + srcYi * srcPitch;
-        const uint8_t* srow1 = srow0 + srcPitch;
-        uint8_t* dline = dst + y * dstPitch;
-
-        for (int x = 0; x < dstW; ++x)
-        {
-            float srcXf = (float)x * srcW / dstW;
-            int srcXi = (int)srcXf;
-            if (srcXi >= srcW - 1) srcXi = srcW - 2;
-            float fx = srcXf - srcXi;
-            float ifx = 1.0f - fx;
-
-            float v = ifx * ify * srow0[srcXi]
-                    + fx  * ify * srow0[srcXi + 1]
-                    + ifx * fy  * srow1[srcXi]
-                    + fx  * fy  * srow1[srcXi + 1];
-            *dline++ = (uint8_t)(v + 0.5f);
-        }
-    }
-    return dst;
-}
-
-// ======================================================================
-// Nearest-neighbor sampling helper
-// ======================================================================
+// Nearest-neighbor sampling at floating-point source coordinates.
 inline uint32_t SampleNearest(const uint8_t* src, int srcW, int srcH, int srcPitch,
                               float sx, float sy)
 {
@@ -170,9 +29,7 @@ inline uint32_t SampleNearest(const uint8_t* src, int srcW, int srcH, int srcPit
     return *(const uint32_t*)(src + iy * srcPitch + ix * 4);
 }
 
-// ======================================================================
-// Bilinear sampling helper
-// ======================================================================
+// Bilinear sampling at floating-point source coordinates.
 inline uint32_t SampleBilinear(const uint8_t* src, int srcW, int srcH, int srcPitch,
                                float sx, float sy)
 {
@@ -186,65 +43,44 @@ inline uint32_t SampleBilinear(const uint8_t* src, int srcW, int srcH, int srcPi
     float fy = sy - iy;
     float ifx = 1.0f - fx;
     float ify = 1.0f - fy;
-
     const uint8_t* p00 = src + iy * srcPitch + ix * 4;
     const uint8_t* p10 = p00 + 4;
     const uint8_t* p01 = p00 + srcPitch;
     const uint8_t* p11 = p01 + 4;
-
     uint8_t r = (uint8_t)(ifx * ify * p00[0] + fx * ify * p10[0] + ifx * fy * p01[0] + fx * fy * p11[0] + 0.5f);
     uint8_t g = (uint8_t)(ifx * ify * p00[1] + fx * ify * p10[1] + ifx * fy * p01[1] + fx * fy * p11[1] + 0.5f);
     uint8_t b = (uint8_t)(ifx * ify * p00[2] + fx * ify * p10[2] + ifx * fy * p01[2] + fx * fy * p11[2] + 0.5f);
     uint8_t a = (uint8_t)(ifx * ify * p00[3] + fx * ify * p10[3] + ifx * fy * p01[3] + fx * fy * p11[3] + 0.5f);
-
     return (uint32_t)a << 24 | (uint32_t)b << 16 | (uint32_t)g << 8 | r;
 }
 
-// ======================================================================
-// General image resize with different interpolation modes
-// mode: 0=nearest, 1=bilinear, 2=bicubic
-// ======================================================================
-inline void ResizeRGBA(
-    const uint8_t* src, int srcW, int srcH, int srcPitch,
-    uint8_t* dst, int dstW, int dstH, int dstPitch,
-    int mode)
+// Floating-point RGBA resize. Only used as the fallback for render methods
+// that have no 16.16 fixed-point stretch kernel; the main stretch/affine
+// paths sample through fixed-point stepping in InternalAffineQuadBlt.
+inline void ResizeRGBA(const uint8_t* src, int srcW, int srcH, int srcPitch,
+                       uint8_t* dst, int dstW, int dstH, int dstPitch,
+                       int mode)
 {
     for (int y = 0; y < dstH; ++y)
     {
         float srcYf = (float)y * srcH / dstH;
         uint8_t* dline = dst + y * dstPitch;
-
         for (int x = 0; x < dstW; ++x)
         {
             float srcXf = (float)x * srcW / dstW;
-            uint32_t pixel;
-
-            switch (mode)
-            {
-                case 0: // nearest
-                    pixel = SampleNearest(src, srcW, srcH, srcPitch, srcXf, srcYf);
-                    break;
-                case 1: // bilinear
-                default:
-                    pixel = SampleBilinear(src, srcW, srcH, srcPitch, srcXf, srcYf);
-                    break;
-            }
+            uint32_t pixel = mode == 0 ? SampleNearest(src, srcW, srcH, srcPitch, srcXf, srcYf)
+                                       : SampleBilinear(src, srcW, srcH, srcPitch, srcXf, srcYf);
             *(uint32_t*)dline = pixel;
             dline += 4;
         }
     }
 }
 
-// ======================================================================
-// Box filter (average filter) for RGBA images
-// ======================================================================
-inline void BoxFilterRGBA(
-    const uint8_t* src, int srcW, int srcH, int srcPitch,
-    uint8_t* dst, int dstW, int dstH, int dstPitch,
-    int kernelW, int kernelH)
+// Box (area average) filter for RGBA images, via 2D prefix sums.
+inline void BoxFilterRGBA(const uint8_t* src, int srcW, int srcH, int srcPitch,
+                          uint8_t* dst, int dstW, int dstH, int dstPitch,
+                          int kernelW, int kernelH)
 {
-    // Integral image: (src_h+1) × (src_w+1) entries, each holding 4×uint32.
-    // Stored flat as uint32_t[rows * cols * 4].
     const int iw = srcW + 1;
     const int ih = srcH + 1;
     std::vector<uint32_t> integral(ih * iw * 4, 0);
@@ -269,19 +105,16 @@ inline void BoxFilterRGBA(
     }
 
     const int hk = kernelW / 2, vk = kernelH / 2;
-
     for (int y = 0; y < dstH; y++)
     {
         uint8_t* dst_row = dst + y * dstPitch;
         const int y1 = std::max(0, y - vk);
         const int y2 = std::min(srcH, y + vk + 1);
-
         for (int x = 0; x < dstW; x++)
         {
             const int x1 = std::max(0, x - hk);
             const int x2 = std::min(srcW, x + hk + 1);
             const int area = (x2 - x1) * (y2 - y1);
-
             const uint32_t* tl = integral.data() + y1 * iw * 4 + x1 * 4;
             const uint32_t* tr = integral.data() + y1 * iw * 4 + x2 * 4;
             const uint32_t* bl = integral.data() + y2 * iw * 4 + x1 * 4;
@@ -294,105 +127,46 @@ inline void BoxFilterRGBA(
     }
 }
 
-// ======================================================================
-// 2x3 matrix (affine transform) and 3x3 matrix (perspective transform) utilities
-// ======================================================================
-
-// Solve 2x2 linear system: ax + by = e, cx + dy = f
-inline bool Solve2x2(double a, double b, double c, double d,
-                     double e, double f,
-                     double& x, double& y)
-{
-    double det = a * d - b * c;
-    if (fabs(det) < 1e-15) return false;
-    x = (e * d - b * f) / det;
-    y = (a * f - e * c) / det;
-    return true;
-}
-
-// Get affine transform from 3 points
-// For each point: dst_x = a*src_x + b*src_y + c, dst_y = d*src_x + e*src_y + f
-inline void GetAffineTransform(
-    const double* srcX, const double* srcY,
-    const double* dstX, const double* dstY,
-    double* mat6) // [a,b,c,d,e,f]
-{
-    // Solve for a,b,c using 3 equations from x coordinates
-    // Actually we have 3 points with 2 equations each = 6 equations, 6 unknowns
-    // The standard solution: set up matrix equation M * [a,b,c,d,e,f]^T = [dstX0,dstY0,...]^T
-    // But since each row only depends on either a,b,c or d,e,f, we can solve separately
-
-    // For a,b,c: 
-    // srcX0*a + srcY0*b + 1*c = dstX0
-    // srcX1*a + srcY1*b + 1*c = dstX1
-    // srcX2*a + srcY2*b + 1*c = dstX2
-    // Solve linear system 3x3
-
-    double detABC = srcX[0] * (srcY[1] - srcY[2]) + srcX[1] * (srcY[2] - srcY[0]) + srcX[2] * (srcY[0] - srcY[1]);
-    if (fabs(detABC) < 1e-15)
-    {
-        // Singular, fallback to identity
-        mat6[0] = 1.0; mat6[1] = 0.0; mat6[2] = 0.0;
-        mat6[3] = 0.0; mat6[4] = 1.0; mat6[5] = 0.0;
-        return;
-    }
-    double invDet = 1.0 / detABC;
-    mat6[0] = ((srcY[1] - srcY[2]) * dstX[0] + (srcY[2] - srcY[0]) * dstX[1] + (srcY[0] - srcY[1]) * dstX[2]) * invDet;
-    mat6[1] = ((srcX[2] - srcX[1]) * dstX[0] + (srcX[0] - srcX[2]) * dstX[1] + (srcX[1] - srcX[0]) * dstX[2]) * invDet;
-    mat6[2] = ((srcX[1]*srcY[2] - srcX[2]*srcY[1]) * dstX[0] + (srcX[2]*srcY[0] - srcX[0]*srcY[2]) * dstX[1] + (srcX[0]*srcY[1] - srcX[1]*srcY[0]) * dstX[2]) * invDet;
-
-    mat6[3] = ((srcY[1] - srcY[2]) * dstY[0] + (srcY[2] - srcY[0]) * dstY[1] + (srcY[0] - srcY[1]) * dstY[2]) * invDet;
-    mat6[4] = ((srcX[2] - srcX[1]) * dstY[0] + (srcX[0] - srcX[2]) * dstY[1] + (srcX[1] - srcX[0]) * dstY[2]) * invDet;
-    mat6[5] = ((srcX[1]*srcY[2] - srcX[2]*srcY[1]) * dstY[0] + (srcX[2]*srcY[0] - srcX[0]*srcY[2]) * dstY[1] + (srcX[0]*srcY[1] - srcX[1]*srcY[0]) * dstY[2]) * invDet;
-}
-
-// Get perspective transform from 4 points
-// For each point: 
+// Perspective transform (3x3 homography, bottom-right = 1) from 4 point pairs.
 //   dst_x = (a*src_x + b*src_y + c) / (g*src_x + h*src_y + 1)
 //   dst_y = (d*src_x + e*src_y + f) / (g*src_x + h*src_y + 1)
-// Rearranged:
-//   a*src_x + b*src_y + c - g*src_x*dst_x - h*src_y*dst_x = dst_x
-//   d*src_x + e*src_y + f - g*src_x*dst_y - h*src_y*dst_y = dst_y
-inline bool GetPerspectiveTransform(
-    const double* srcX, const double* srcY,
-    const double* dstX, const double* dstY,
-    double* mat8) // [a,b,c,d,e,f,g,h] for matrix [[a,b,c],[d,e,f],[g,h,1]]
+inline bool GetPerspectiveTransform(const double* srcX, const double* srcY,
+                                    const double* dstX, const double* dstY,
+                                    double* mat8)
 {
-    // Set up 8x8 linear system
-    // Actually solve using the standard technique: 
-    // We have 8 unknowns. Form matrix equation and solve via Gaussian elimination.
-    
-    double M[8][9]; // augmented matrix
+    double M[8][9];
     for (int i = 0; i < 4; ++i)
     {
         int r = i * 2;
-        // Equation for dst_x
-        M[r][0] = srcX[i];  M[r][1] = srcY[i];  M[r][2] = 1.0;
-        M[r][3] = 0.0;      M[r][4] = 0.0;      M[r][5] = 0.0;
+        M[r][0] = srcX[i]; M[r][1] = srcY[i]; M[r][2] = 1.0;
+        M[r][3] = 0.0;     M[r][4] = 0.0;     M[r][5] = 0.0;
         M[r][6] = -srcX[i] * dstX[i]; M[r][7] = -srcY[i] * dstX[i];
         M[r][8] = dstX[i];
-        // Equation for dst_y
-        M[r+1][0] = 0.0;    M[r+1][1] = 0.0;    M[r+1][2] = 0.0;
-        M[r+1][3] = srcX[i]; M[r+1][4] = srcY[i]; M[r+1][5] = 1.0;
-        M[r+1][6] = -srcX[i] * dstY[i]; M[r+1][7] = -srcY[i] * dstY[i];
-        M[r+1][8] = dstY[i];
+        M[r + 1][0] = 0.0;     M[r + 1][1] = 0.0;     M[r + 1][2] = 0.0;
+        M[r + 1][3] = srcX[i]; M[r + 1][4] = srcY[i]; M[r + 1][5] = 1.0;
+        M[r + 1][6] = -srcX[i] * dstY[i]; M[r + 1][7] = -srcY[i] * dstY[i];
+        M[r + 1][8] = dstY[i];
     }
-
-    // Gaussian elimination with partial pivoting
     for (int col = 0; col < 8; ++col)
     {
-        // Find pivot
         int maxRow = col;
         double maxVal = fabs(M[col][col]);
         for (int row = col + 1; row < 8; ++row)
         {
             double v = fabs(M[row][col]);
-            if (v > maxVal) { maxVal = v; maxRow = row; }
+            if (v > maxVal)
+            {
+                maxVal = v;
+                maxRow = row;
+            }
         }
-        if (maxVal < 1e-15) return false; // singular
-        if (maxRow != col) std::swap(M[col], M[maxRow]);
-
-        // Eliminate rows below
+        if (maxVal < 1e-15)
+            return false;
+        if (maxRow != col)
+        {
+            for (int j = 0; j <= 8; ++j)
+                std::swap(M[col][j], M[maxRow][j]);
+        }
         for (int row = col + 1; row < 8; ++row)
         {
             double factor = M[row][col] / M[col][col];
@@ -400,8 +174,6 @@ inline bool GetPerspectiveTransform(
                 M[row][j] -= factor * M[col][j];
         }
     }
-
-    // Back substitution
     for (int row = 7; row >= 0; --row)
     {
         double sum = M[row][8];
@@ -412,110 +184,37 @@ inline bool GetPerspectiveTransform(
     return true;
 }
 
-// ======================================================================
-// Warp image using affine transform (inverse mapping)
-// mat6 = [a,b,c,d,e,f] transforms src->dst: dst_x = a*src_x + b*src_y + c
-// We invert it to compute for each dst pixel the corresponding src pixel
-// ======================================================================
-inline void WarpAffineRGBA(
-    const uint8_t* src, int srcW, int srcH, int srcPitch,
-    uint8_t* dst, int dstW, int dstH, int dstPitch,
-    const double* mat6, // [a,b,c,d,e,f] forward transform: dst = A * src + b
-    int mode)
+// Inverse-mapped perspective warp for the general (non-parallelogram) quad
+// fallback path. `mat8` maps source -> destination coordinates.
+inline void WarpPerspectiveRGBA(const uint8_t* src, int srcW, int srcH, int srcPitch,
+                                uint8_t* dst, int dstW, int dstH, int dstPitch,
+                                const double* mat8, int mode)
 {
-    // Invert the affine matrix: compute inverse of [[a,b],[d,e]] and adjust translation
-    double a = mat6[0], b = mat6[1], c = mat6[2];
-    double d = mat6[3], e = mat6[4], f = mat6[5];
-    
-    double det = a * e - b * d;
-    if (fabs(det) < 1e-15)
-    {
-        memset(dst, 0, dstPitch * dstH);
-        return;
-    }
-    double invDet = 1.0 / det;
-    double invA = e * invDet, invB = -b * invDet;
-    double invD = -d * invDet, invE = a * invDet;
-    // inv translation: -inv(A) * [c,f]
-    double invC = -(invA * c + invB * f);
-    double invF = -(invD * c + invE * f);
-
-    for (int y = 0; y < dstH; ++y)
-    {
-        uint8_t* dline = dst + y * dstPitch;
-        for (int x = 0; x < dstW; ++x)
-        {
-            double cx = x + 0.5;
-            double cy = y + 0.5;
-            float sx = (float)(invA * cx + invB * cy + invC);
-            float sy = (float)(invD * cx + invE * cy + invF);
-            if (sx < 0.5f || sx >= srcW - 0.5f || sy < 0.5f || sy >= srcH - 0.5f)
-            {
-                *(uint32_t*)dline = 0;
-                dline += 4;
-                continue;
-            }
-
-            uint32_t pixel;
-            if (mode == 0)
-                pixel = SampleNearest(src, srcW, srcH, srcPitch, sx, sy);
-            else
-                pixel = SampleBilinear(src, srcW, srcH, srcPitch, sx, sy);
-            *(uint32_t*)dline = pixel;
-            dline += 4;
-        }
-    }
-}
-
-// ======================================================================
-// Warp image using perspective transform (inverse mapping)
-// mat8 = [a,b,c,d,e,f,g,h] for matrix [[a,b,c],[d,e,f],[g,h,1]]
-// Forward transform: dst_x = (a*src_x + b*src_y + c) / (g*src_x + h*src_y + 1)
-//                    dst_y = (d*src_x + e*src_y + f) / (g*src_x + h*src_y + 1)
-// We compute inverse by solving per-pixel
-// ======================================================================
-inline void WarpPerspectiveRGBA(
-    const uint8_t* src, int srcW, int srcH, int srcPitch,
-    uint8_t* dst, int dstW, int dstH, int dstPitch,
-    const double* mat8, // [a,b,c,d,e,f,g,h]
-    int mode)
-{
-    // For perspective transform, we iterate over destination pixels
-    // and compute source coordinates using the inverse transform.
-    // The inverse perspective transform is another perspective transform.
-    // We compute it by inverting the 3x3 matrix.
-    
     double a = mat8[0], b = mat8[1], c = mat8[2];
     double d = mat8[3], e = mat8[4], f = mat8[5];
     double g = mat8[6], h = mat8[7];
-    
-    // Build 3x3 matrix: [[a,b,c],[d,e,f],[g,h,1]]
-    // Invert it
-    double det = a*(e*1 - f*h) - b*(d*1 - f*g) + c*(d*h - e*g);
+    double det = a * (e - f * h) - b * (d - f * g) + c * (d * h - e * g);
     if (fabs(det) < 1e-15)
     {
-        memset(dst, 0, dstPitch * dstH);
+        memset(dst, 0, (size_t)dstPitch * dstH);
         return;
     }
     double invDet = 1.0 / det;
-    
-    // Inverse matrix
-    double invA = (e * 1 - f * h) * invDet;
-    double invB = (c * h - b * 1) * invDet;
+    double invA = (e - f * h) * invDet;
+    double invB = (c * h - b) * invDet;
     double invC = (b * f - c * e) * invDet;
-    double invD = (f * g - d * 1) * invDet;
-    double invE = (a * 1 - c * g) * invDet;
+    double invD = (f * g - d) * invDet;
+    double invE = (a - c * g) * invDet;
     double invF = (c * d - a * f) * invDet;
     double invG = (d * h - e * g) * invDet;
     double invH = (b * g - a * h) * invDet;
     double invI = (a * e - b * d) * invDet;
-    
+
     for (int y = 0; y < dstH; ++y)
     {
         uint8_t* dline = dst + y * dstPitch;
         for (int x = 0; x < dstW; ++x)
         {
-            // Apply inverse perspective transform
             double cx = x + 0.5;
             double cy = y + 0.5;
             double denom = invG * cx + invH * cy + invI;
@@ -533,12 +232,8 @@ inline void WarpPerspectiveRGBA(
                 dline += 4;
                 continue;
             }
-
-            uint32_t pixel;
-            if (mode == 0)
-                pixel = SampleNearest(src, srcW, srcH, srcPitch, sx, sy);
-            else
-                pixel = SampleBilinear(src, srcW, srcH, srcPitch, sx, sy);
+            uint32_t pixel = mode == 0 ? SampleNearest(src, srcW, srcH, srcPitch, sx, sy)
+                                       : SampleBilinear(src, srcW, srcH, srcPitch, sx, sy);
             *(uint32_t*)dline = pixel;
             dline += 4;
         }
@@ -1025,8 +720,6 @@ public:
 
 class tTVPRenderMethod_Software : public iTVPRenderMethod
 {
-    uint32_t _nameHash = 0;
-
 public:
     virtual void DoRender(iTVPTexture2D* _tar,
                           const tTVPRect& rctar,
@@ -1036,13 +729,6 @@ public:
                           const tTVPRect& rcsrc,
                           iTVPTexture2D* rule,
                           const tTVPRect& rcrule) = 0;
-
-    uint32_t GetNameHash()
-    {
-        if (!_nameHash)
-            _nameHash = tTJSHashFunc<tjs_char*>::Make(Name.c_str());
-        return _nameHash;
-    }
 };
 
 template<typename TSrc,
@@ -2076,355 +1762,7 @@ public:
     }
 };
 
-// some blur operation template functions to select algorithm by base
-// integer type
-template<typename tARGB, typename base_int_type>
-void TVPAddSubVertSum(base_int_type* dest,
-                      const tjs_uint32* addline,
-                      const tjs_uint32* subline,
-                      tjs_int len)
-{
-}
-template<>
-void TVPAddSubVertSum<tTVPARGB<tjs_uint16>, tjs_uint16>(tjs_uint16* dest,
-                                                        const tjs_uint32* addline,
-                                                        const tjs_uint32* subline,
-                                                        tjs_int len)
-{
-    TVPAddSubVertSum16(dest, addline, subline, len);
-}
-template<>
-void TVPAddSubVertSum<tTVPARGB_AA<tjs_uint16>, tjs_uint16>(tjs_uint16* dest,
-                                                           const tjs_uint32* addline,
-                                                           const tjs_uint32* subline,
-                                                           tjs_int len)
-{
-    TVPAddSubVertSum16_d(dest, addline, subline, len);
-}
-template<>
-void TVPAddSubVertSum<tTVPARGB<tjs_uint32>, tjs_uint32>(tjs_uint32* dest,
-                                                        const tjs_uint32* addline,
-                                                        const tjs_uint32* subline,
-                                                        tjs_int len)
-{
-    TVPAddSubVertSum32(dest, addline, subline, len);
-}
-template<>
-void TVPAddSubVertSum<tTVPARGB_AA<tjs_uint32>, tjs_uint32>(tjs_uint32* dest,
-                                                           const tjs_uint32* addline,
-                                                           const tjs_uint32* subline,
-                                                           tjs_int len)
-{
-    TVPAddSubVertSum32_d(dest, addline, subline, len);
-}
-
-template<typename tARGB, typename base_int_type>
-void TVPDoBoxBlurAvg(tjs_uint32* dest,
-                     base_int_type* sum,
-                     const base_int_type* add,
-                     const base_int_type* sub,
-                     tjs_int n,
-                     tjs_int len)
-{
-}
-template<>
-void TVPDoBoxBlurAvg<tTVPARGB<tjs_uint16>, tjs_uint16>(tjs_uint32* dest,
-                                                       tjs_uint16* sum,
-                                                       const tjs_uint16* add,
-                                                       const tjs_uint16* sub,
-                                                       tjs_int n,
-                                                       tjs_int len)
-{
-    TVPDoBoxBlurAvg16(dest, sum, add, sub, n, len);
-}
-template<>
-void TVPDoBoxBlurAvg<tTVPARGB_AA<tjs_uint16>, tjs_uint16>(tjs_uint32* dest,
-                                                          tjs_uint16* sum,
-                                                          const tjs_uint16* add,
-                                                          const tjs_uint16* sub,
-                                                          tjs_int n,
-                                                          tjs_int len)
-{
-    TVPDoBoxBlurAvg16_d(dest, sum, add, sub, n, len);
-}
-template<>
-void TVPDoBoxBlurAvg<tTVPARGB<tjs_uint32>, tjs_uint32>(tjs_uint32* dest,
-                                                       tjs_uint32* sum,
-                                                       const tjs_uint32* add,
-                                                       const tjs_uint32* sub,
-                                                       tjs_int n,
-                                                       tjs_int len)
-{
-    TVPDoBoxBlurAvg32(dest, sum, add, sub, n, len);
-}
-template<>
-void TVPDoBoxBlurAvg<tTVPARGB_AA<tjs_uint32>, tjs_uint32>(tjs_uint32* dest,
-                                                          tjs_uint32* sum,
-                                                          const tjs_uint32* add,
-                                                          const tjs_uint32* sub,
-                                                          tjs_int n,
-                                                          tjs_int len)
-{
-    TVPDoBoxBlurAvg32_d(dest, sum, add, sub, n, len);
-}
-
-template<typename tARGB>
-struct TDoBoxBlurLoop
-{
-
-    static void DoBoxBlurLoop(const tTVPRect& rect,
-                              const tTVPRect& area,
-                              tjs_int width /*of texture*/,
-                              tjs_int height /*of texture*/,
-                              tjs_uint32* line0,
-                              tjs_int pitch)
-    {
-
-        tjs_int dest_buf_size = area.top <= 0 ? (1 - area.top) : 0;
-
-        tjs_int vert_sum_left_limit = rect.left + area.left;
-        if (vert_sum_left_limit < 0)
-            vert_sum_left_limit = 0;
-        tjs_int vert_sum_right_limit = (rect.right - 1) + area.right;
-        if (vert_sum_right_limit >= width)
-            vert_sum_right_limit = width - 1;
-
-        tARGB* vert_sum = nullptr;         // vertical sum of the pixel
-        std::vector<tjs_uint32*> dest_buf; // destination pixel temporary buffer
-        //		std::vector<std::vector<tjs_uint32> > dest_buf;
-
-        tjs_int vert_sum_count;
-
-        try
-        {
-            // allocate buffers
-            vert_sum = (tARGB*)TJSAlignedAlloc(
-                sizeof(tARGB) * (vert_sum_right_limit - vert_sum_left_limit + 1 + 1),
-                4); // use 128bit aligned allocation
-
-            if (dest_buf_size)
-            {
-                dest_buf.resize(dest_buf_size);
-                for (tjs_int i = 0; i < dest_buf_size; i++)
-                {
-                    dest_buf[i] = (tjs_uint32*)TJSAlignedAlloc(rect.right - rect.left, 4);
-                }
-            }
-
-            // initialize vert_sum
-            {
-                for (tjs_int i = vert_sum_right_limit - vert_sum_left_limit + 1 - 1; i >= 0; i--)
-                    vert_sum[i].Zero();
-
-                tjs_int v_init_start = rect.top + area.top;
-                if (v_init_start < 0)
-                    v_init_start = 0;
-                tjs_int v_init_end = rect.top + area.bottom;
-                if (v_init_end >= height)
-                    v_init_end = height - 1;
-                vert_sum_count = v_init_end - v_init_start + 1;
-                for (tjs_int y = v_init_start; y <= v_init_end; y++)
-                {
-                    const tjs_uint32* add_line;
-                    add_line = line0 + pitch * y;
-                    tARGB* vs = vert_sum;
-                    for (int x = vert_sum_left_limit; x <= vert_sum_right_limit; x++)
-                        *(vs++) += add_line[x];
-                }
-            }
-
-            // prepare variables to be used in following loop
-            tjs_int h_init_start = rect.left + area.left; // this always be the same
-            // value as vert_sum_left_limit
-            if (h_init_start < 0)
-                h_init_start = 0;
-            tjs_int h_init_end = rect.left + area.right;
-            if (h_init_end >= width)
-                h_init_end = width - 1;
-
-            tjs_int left_frac_len = rect.left + area.left < 0 ? -(rect.left + area.left) : 0;
-            tjs_int right_frac_len =
-                rect.right + area.right >= width ? rect.right + area.right - width + 1 : 0;
-            tjs_int center_len = rect.right - rect.left - left_frac_len - right_frac_len;
-
-            if (center_len < 0)
-            {
-                left_frac_len = rect.right - rect.left;
-                right_frac_len = 0;
-                center_len = 0;
-            }
-            tjs_int left_frac_lim = rect.left + left_frac_len;
-            tjs_int center_lim = rect.left + left_frac_len + center_len;
-
-            // for each line
-            tjs_int dest_buf_free = dest_buf_size;
-            tjs_int dest_buf_wp = 0;
-
-            for (tjs_int y = rect.top; y < rect.bottom; y++)
-            {
-                // rotate dest_buf
-                if (dest_buf_free == 0)
-                {
-                    // dest_buf is full;
-                    // write last dest_buf back to the bitmap
-                    memcpy(rect.left + line0 + pitch * (y - dest_buf_size),
-                           &dest_buf[dest_buf_wp][0],
-                           (rect.right - rect.left) * sizeof(tjs_uint32));
-                }
-                else
-                {
-                    dest_buf_free--;
-                }
-
-                // build initial sum
-                tARGB sum;
-                sum.Zero();
-                tjs_int horz_sum_count = h_init_end - h_init_start + 1;
-
-                for (tjs_int x = h_init_start; x <= h_init_end; x++)
-                    sum += vert_sum[x - vert_sum_left_limit];
-
-                // process a line
-                tjs_uint32* dp = &dest_buf[dest_buf_wp][0];
-                tjs_int x = rect.left;
-
-                //- do left fraction part
-                for (; x < left_frac_lim; x++)
-                {
-                    tARGB tmp = sum;
-                    tmp.average(horz_sum_count * vert_sum_count);
-
-                    *(dp++) = tmp;
-
-                    // update sum
-                    if (x + area.left >= 0)
-                    {
-                        sum -= vert_sum[x + area.left - vert_sum_left_limit];
-                        horz_sum_count--;
-                    }
-                    if (x + area.right + 1 < width)
-                    {
-                        sum += vert_sum[x + area.right + 1 - vert_sum_left_limit];
-                        horz_sum_count++;
-                    }
-                }
-
-                //- do center part
-                if (center_len > 0)
-                {
-                    // uses function in tvpgl
-                    TVPDoBoxBlurAvg<tARGB>(
-                        dp, &sum.packed,
-                        &(vert_sum + x + area.right + 1 - vert_sum_left_limit)->packed,
-                        &(vert_sum + x + area.left - vert_sum_left_limit)->packed,
-                        horz_sum_count * vert_sum_count, center_len);
-                    dp += center_len;
-                }
-                x = center_lim;
-
-                //- do right fraction part
-                for (; x < rect.right; x++)
-                {
-                    tARGB tmp = sum;
-                    tmp.average(horz_sum_count * vert_sum_count);
-
-                    *(dp++) = tmp;
-
-                    // update sum
-                    if (x + area.left >= 0)
-                    {
-                        sum -= vert_sum[x + area.left - vert_sum_left_limit];
-                        horz_sum_count--;
-                    }
-                    if (x + area.right + 1 < width)
-                    {
-                        sum += vert_sum[x + area.right + 1 - vert_sum_left_limit];
-                        horz_sum_count++;
-                    }
-                }
-
-                // update vert_sum
-                if (y != rect.bottom - 1)
-                {
-                    const tjs_uint32* sub_line;
-                    const tjs_uint32* add_line;
-                    sub_line = y + area.top < 0 ? nullptr : (line0 + (y + area.top) * pitch);
-                    add_line = y + area.bottom + 1 >= height
-                                   ? nullptr
-                                   : (line0 + (y + area.bottom + 1) * pitch);
-
-                    if (sub_line && add_line)
-                    {
-                        // both sub_line and add_line are available
-                        // uses function in tvpgl
-                        TVPAddSubVertSum<tARGB>(&vert_sum->packed, add_line + vert_sum_left_limit,
-                                                sub_line + vert_sum_left_limit,
-                                                vert_sum_right_limit - vert_sum_left_limit + 1);
-                    }
-                    else if (sub_line)
-                    {
-                        // only sub_line is available
-                        tARGB* vs = vert_sum;
-                        for (int x = vert_sum_left_limit; x <= vert_sum_right_limit; x++)
-                            *vs -= sub_line[x], vs++;
-                        vert_sum_count--;
-                    }
-                    else if (add_line)
-                    {
-                        // only add_line is available
-                        tARGB* vs = vert_sum;
-                        for (int x = vert_sum_left_limit; x <= vert_sum_right_limit; x++)
-                            *vs += add_line[x], vs++;
-                        vert_sum_count++;
-                    }
-                }
-
-                // step dest_buf_wp
-                dest_buf_wp++;
-                if (dest_buf_wp >= dest_buf_size)
-                    dest_buf_wp = 0;
-            }
-
-            // write remaining dest_buf back to the bitmap
-            while (dest_buf_free < dest_buf_size)
-            {
-                memcpy(rect.left + line0 + (rect.bottom - (dest_buf_size - dest_buf_free)) * pitch,
-                       &dest_buf[dest_buf_wp][0], (rect.right - rect.left) * sizeof(tjs_uint32));
-
-                dest_buf_wp++;
-                if (dest_buf_wp >= dest_buf_size)
-                    dest_buf_wp = 0;
-                dest_buf_free++;
-            }
-        }
-        catch (...)
-        {
-            // exception caught
-            if (vert_sum)
-                TJSAlignedDealloc(vert_sum);
-            if (dest_buf_size)
-            {
-                for (tjs_int i = 0; i < dest_buf_size; i++)
-                {
-                    TJSAlignedDealloc(dest_buf[i]);
-                }
-            }
-            throw;
-        }
-
-        // free buffeers
-        TJSAlignedDealloc(vert_sum);
-        if (dest_buf_size)
-        {
-            for (tjs_int i = 0; i < dest_buf_size; i++)
-            {
-                TJSAlignedDealloc(dest_buf[i]);
-            }
-        }
-    }
-};
-
-template<typename Func16, typename Func32>
+// Box blur via integral image (area average).
 class tTVPRenderMethod_DoBoxBlur : public tTVPRenderMethod_DirectCopy
 {
     tTVPRect area;
@@ -2446,20 +1784,11 @@ public:
     {
         switch (id)
         {
-            case 0:
-                area.left = v;
-                break;
-            case 1:
-                area.top = v;
-                break;
-            case 2:
-                area.right = v;
-                break;
-            case 3:
-                area.bottom = v;
-                break;
-            default:
-                break;
+            case 0: area.left = v; break;
+            case 1: area.top = v; break;
+            case 2: area.right = v; break;
+            case 3: area.bottom = v; break;
+            default: break;
         }
     }
     virtual void DoRender(iTVPTexture2D* tar,
@@ -2473,17 +1802,13 @@ public:
     {
         int sw = rcsrc.get_width(), sh = rcsrc.get_height(), dw = rctar.get_width(),
             dh = rctar.get_height();
-
         int spitch = src->GetPitch();
         const uint8_t* sdata =
             (const uint8_t*)src->GetPixelData() + (rcsrc.top * spitch + rcsrc.left * 4);
         uint8_t* ddata = (uint8_t*)tar->GetScanLineForWrite(rcdst.top) + rcdst.left * 4;
         int dpitch = tar->GetPitch();
-
-        TVPImageUtils::BoxFilterRGBA(
-            sdata, sw, sh, spitch,
-            ddata, dw, dh, dpitch,
-            area.get_width() + 1, area.get_height() + 1);
+        TVPImageUtils::BoxFilterRGBA(sdata, sw, sh, spitch, ddata, dw, dh, dpitch,
+                                     area.get_width() + 1, area.get_height() + 1);
     }
 };
 
@@ -2589,19 +1914,6 @@ struct tRenderMethodCache
         Info[bmPsDifference].Init(mgr, nullptr, nullptr, "PsDiffBlend", "PsDiffBlend");
         Info[bmPsDifference5].Init(mgr, nullptr, nullptr, "PsDiff5Blend", "PsDiff5Blend");
         Info[bmPsExclusion].Init(mgr, nullptr, nullptr, "PsExclusionBlend", "PsExclusionBlend");
-    }
-
-    iTVPRenderMethod* GetRenderMethod(const char* name, bool hda)
-    {
-        if (hda)
-        {
-            ;
-        }
-        else
-        {
-            ;
-        }
-        return nullptr;
     }
 };
 
@@ -2760,10 +2072,76 @@ static int stretchMode[4] = {
     2, // stCubic -> bicubic (approximated as bilinear)
 };
 
-static double tTVPPointD_distQ(const tTVPPointD& p0, const tTVPPointD& p1)
+extern "C"
 {
-    double dx = p0.x - p1.x, dy = p0.y - p1.y;
-    return dx * dx + dy * dy;
+    extern unsigned char TVPOpacityOnOpacityTable[256 * 256];
+    extern unsigned char TVPNegativeMulTable[256 * 256];
+}
+
+// Combined alpha-on-alpha blend table: low byte = opacity-on-opacity ratio,
+// high byte = negative-multiply result alpha. One 16-bit lookup replaces the
+// two byte table lookups of the generic tvpgl row kernels.
+static tjs_uint16 TVPSoftwareBlendTable[256 * 256];
+static bool TVPSoftwareBlendTableReady = false;
+
+static void TVPInitSoftwareBlendTable()
+{
+    for (int i = 0; i < 256 * 256; i++)
+        TVPSoftwareBlendTable[i] =
+            (tjs_uint16)(TVPOpacityOnOpacityTable[i] | (TVPNegativeMulTable[i] << 8));
+    TVPSoftwareBlendTableReady = true;
+}
+
+// Scalar 16.16 stretch kernel for alpha-on-alpha blending (bit-identical to
+// TVPStretchAlphaBlend_d_c, but with a single blend table lookup per pixel).
+static void TVPSoftwareStretchAlphaBlend_d(tjs_uint32* dest,
+                                           tjs_int len,
+                                           const tjs_uint32* src,
+                                           tjs_int srcstart,
+                                           tjs_int srcstep)
+{
+    for (tjs_int i = 0; i < len; i++)
+    {
+        tjs_uint32 s = src[srcstart >> 16];
+        srcstart += srcstep;
+        tjs_uint32 d = *dest;
+        tjs_uint32 v = TVPSoftwareBlendTable[((s >> 16) & 0xff00) + (d >> 24)];
+        tjs_uint32 sopa = v & 0xff;
+        tjs_uint32 d1 = d & 0xff00ff;
+        d1 = (d1 + (((s & 0xff00ff) - d1) * sopa >> 8)) & 0xff00ff;
+        tjs_uint32 dg = d & 0xff00;
+        tjs_uint32 sg = s & 0xff00;
+        *dest++ = d1 + ((dg + ((sg - dg) * sopa >> 8)) & 0xff00) +
+                  (((tjs_uint32)v << 16) & 0xff000000u);
+    }
+}
+
+// Scalar 16.16 affine (2D stepping) kernel for alpha-on-alpha blending.
+static void TVPSoftwareLinTransAlphaBlend_d(tjs_uint32* dest,
+                                            tjs_int len,
+                                            const tjs_uint32* src,
+                                            tjs_int sx,
+                                            tjs_int sy,
+                                            tjs_int stepx,
+                                            tjs_int stepy,
+                                            tjs_int srcpitch)
+{
+    for (tjs_int i = 0; i < len; i++)
+    {
+        tjs_uint32 s =
+            *((const tjs_uint32*)((const tjs_uint8*)src + (sy >> 16) * srcpitch) + (sx >> 16));
+        sx += stepx;
+        sy += stepy;
+        tjs_uint32 d = *dest;
+        tjs_uint32 v = TVPSoftwareBlendTable[((s >> 16) & 0xff00) + (d >> 24)];
+        tjs_uint32 sopa = v & 0xff;
+        tjs_uint32 d1 = d & 0xff00ff;
+        d1 = (d1 + (((s & 0xff00ff) - d1) * sopa >> 8)) & 0xff00ff;
+        tjs_uint32 dg = d & 0xff00;
+        tjs_uint32 sg = s & 0xff00;
+        *dest++ = d1 + ((dg + ((sg - dg) * sopa >> 8)) & 0xff00) +
+                  (((tjs_uint32)v << 16) & 0xff000000u);
+    }
 }
 
 static bool isDoubleEqual(double a, double b)
@@ -2772,15 +2150,6 @@ static bool isDoubleEqual(double a, double b)
     if (a < 0)
         a = -a;
     return a < 0.001;
-}
-
-static bool checkQuadSquared(const tTVPPointD* p)
-{
-    double d01 = tTVPPointD_distQ(p[0], p[1]);
-    double d23 = tTVPPointD_distQ(p[2], p[5]);
-    double d12 = tTVPPointD_distQ(p[0], p[2]);
-    double d03 = tTVPPointD_distQ(p[1], p[5]);
-    return isDoubleEqual(d01, d23) && isDoubleEqual(d12, d03);
 }
 
 static iTVPTexture2D* (*_createStaticTexture2D)(tTVPBitmap* bmp,
@@ -3051,15 +2420,11 @@ public:
             RegisterRenderMethod("DoGrayScale", &method);
         }
         {
-            static tTVPRenderMethod_DoBoxBlur<TDoBoxBlurLoop<tTVPARGB<tjs_uint16>>,
-                                              TDoBoxBlurLoop<tTVPARGB<tjs_uint32>>>
-                method;
+            static tTVPRenderMethod_DoBoxBlur method;
             RegisterRenderMethod("BoxBlur", &method);
         }
         {
-            static tTVPRenderMethod_DoBoxBlur<TDoBoxBlurLoop<tTVPARGB_AA<tjs_uint16>>,
-                                              TDoBoxBlurLoop<tTVPARGB_AA<tjs_uint32>>>
-                method;
+            static tTVPRenderMethod_DoBoxBlur method;
             RegisterRenderMethod("BoxBlurAlpha", &method);
         }
 #undef REGISER_BLEND_4
@@ -3186,6 +2551,24 @@ public:
             return;
         if (sw > 0 && sh > 0 && (sw != dw || sh != dh))
         {
+            // Scaling: resample and blend through the 16.16 fixed-point row path
+            // in one pass whenever the method has a matching kernel.
+            TAffuncFunc affineloop;
+            if (tar->GetFormat() == TVPTextureFormat::RGBA &&
+                src->GetFormat() == TVPTextureFormat::RGBA &&
+                GetStretchFunction(static_cast<tTVPRenderMethod_Software*>(method), affineloop))
+            {
+                tTVPPointD pts[3] = {
+                    {(double)rctar.left - 0.5, (double)rctar.top - 0.5},
+                    {(double)rctar.right - 0.5, (double)rctar.top - 0.5},
+                    {(double)rctar.left - 0.5, (double)rctar.bottom - 0.5},
+                };
+                InternalAffineQuadBlt(rctar, rcsrc, rcsrc, src, tar, pts, affineloop);
+                return;
+            }
+
+            // Fallback for methods without a 16.16 kernel (or non-RGBA
+            // formats): resample into a temporary texture, then blend 1:1.
             tTVPRect cr(0, 0, tar->GetWidth(), tar->GetHeight());
             if (cr.left > rctar.left)
             {
@@ -3213,24 +2596,17 @@ public:
             sh = rcsrc.get_height();
             dw = rctar.get_width();
             dh = rctar.get_height();
-            if (sh == 0 || sw == 0 || dh == 0 || dw == 0)
-            {
+            if (sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0)
                 return;
-            }
 
-            const uint8_t* sdata;
             int spitch = src->GetPitch();
-            sdata = (const uint8_t*)src->GetPixelData() + (rcsrc.top * spitch + rcsrc.left * 4);
-
+            const uint8_t* sdata =
+                (const uint8_t*)src->GetPixelData() + (rcsrc.top * spitch + rcsrc.left * 4);
             iTVPTexture2D* tmp = getTempTexture(dw, dh + 1);
             uint8_t* ddata = (uint8_t*)tmp->GetScanLineForWrite(0);
             int dpitch = tmp->GetPitch();
-
-            TVPImageUtils::ResizeRGBA(
-                sdata, sw, sh, spitch,
-                ddata, dw, dh, dpitch,
-                stretchMode[StretchType]);
-
+            TVPImageUtils::ResizeRGBA(sdata, sw, sh, spitch, ddata, dw, dh, dpitch,
+                                      stretchMode[StretchType]);
             tTVPRect rc(0, 0, dw, dh);
             ((tTVPRenderMethod_Software*)method)
                 ->DoRender(tar, rctar, tar, rctar, tmp, rc, nullptr, rc);
@@ -3293,25 +2669,13 @@ public:
         }
     }
 
-    static bool CheckQuad(const tTVPPointD* pt)
-    {
-        if (pt[1].x == pt[3].x && pt[1].y == pt[3].y && pt[2].x == pt[4].x && pt[2].y == pt[4].y)
-            return true;
-        return false;
-    }
-    static bool CheckTextureQuad(const tRenderTexQuadArray& textures)
-    {
-        for (int i = 0; i < textures.size(); ++i)
-        {
-            if (!CheckQuad(textures[i].second))
-                return false;
-        }
-        return true;
-    }
-
 #define TVP_DoAffineLoop_ARGS sxs, sys, dest, l, len, src, srcpitch, sxl, syl, srcrect
 #define TVP_DoBilinearAffineLoop_ARGS \
     sxs, sys, dest, l, len, src, srcpitch, sxl, syl, srccliprect, srcrect
+#define TVP_AFFINE_LOOP_PARAMS \
+    tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len, const tjs_uint8* src, \
+        tjs_int srcpitch, tjs_int sxl, tjs_int syl, const tTVPRect& srccliprect, \
+        const tTVPRect& srcrect
     typedef std::function<void(tjs_int,
                                tjs_int,
                                tjs_uint8*,
@@ -3328,326 +2692,241 @@ public:
     std::unordered_map<iTVPRenderMethod*, std::function<TAffuncFunc(tTVPRenderMethod_Software*)>>
         _stretchMethodFactory;
 
-    TAffuncFunc GetStretchFunction(tTVPRenderMethod_Software* method)
+    void BuildStretchMethodFactory()
     {
-        if (_stretchMethodFactory.empty())
+        if (!TVPSoftwareBlendTableReady)
+            TVPInitSoftwareBlendTable();
+
+        _stretchMethodFactory[GetRenderMethod("Copy")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
         {
-#define TVP_BILINEAR_FORCE_COND false
-            _stretchMethodFactory[GetRenderMethod("Copy")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+            if (StretchType >= stFastLinear)
             {
-                if (TVP_BILINEAR_FORCE_COND || StretchType >= stFastLinear)
-                { // bilinear interpolation
-                    return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                              const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                              const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoBilinearAffineLoop(tTVPInterpStretchCopyFunctionObject(),
-                                                tTVPInterpLinTransCopyFunctionObject(),
-                                                TVP_DoBilinearAffineLoop_ARGS);
-                    };
-                    // 				} else { // !hda
-                    // 					affineloop = [](tjs_int sxs,
-                    // tjs_int sys, tjs_uint8 *dest, tjs_int l,
-                    // tjs_int len, const tjs_uint8 *src, tjs_int
-                    // srcpitch, tjs_int sxl, tjs_int syl,
-                    // const tTVPRect & srccliprect, const tTVPRect &
-                    // srcrect){ TVPDoAffineLoop(
-                    // 							tTVPStretchFunctionObject(TVPStretchColorCopy),
-                    // 							tTVPAffineFunctionObject(TVPLinTransColorCopy),
-                    // 							TVP_DoAffineLoop_ARGS);
-                    // 					};
-                }
-                else
-                { // hda
-                    return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                              const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                              const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchCopy),
-                                        tTVPAffineFunctionObject(TVPLinTransCopy),
-                                        TVP_DoAffineLoop_ARGS);
-                    };
-                }
+                return [](TVP_AFFINE_LOOP_PARAMS)
+                {
+                    TVPDoBilinearAffineLoop(tTVPInterpStretchCopyFunctionObject(),
+                                            tTVPInterpLinTransCopyFunctionObject(),
+                                            TVP_DoBilinearAffineLoop_ARGS);
+                };
+            }
+            return [](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchCopy),
+                                tTVPAffineFunctionObject(TVPLinTransCopy),
+                                TVP_DoAffineLoop_ARGS);
             };
-            _stretchMethodFactory[GetRenderMethod("ConstAlphaBlend")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        };
+        _stretchMethodFactory[GetRenderMethod("ConstAlphaBlend")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa =
+                static_cast<tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend>*>(method)->opa;
+            if (StretchType >= stFastLinear)
             {
-                tjs_int opa =
-                    static_cast<tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend>*>(method)->opa;
-                if (TVP_BILINEAR_FORCE_COND || StretchType >= stFastLinear)
-                { // bilinear interpolation
-                    return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                 const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                 const tTVPRect& srccliprect, const tTVPRect& srcrect)
+                return [opa](TVP_AFFINE_LOOP_PARAMS)
+                {
+                    TVPDoBilinearAffineLoop(
+                        tTVPInterpStretchConstAlphaBlendFunctionObject(opa),
+                        tTVPInterpLinTransConstAlphaBlendFunctionObject(opa),
+                        TVP_DoBilinearAffineLoop_ARGS);
+                };
+            }
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchConstAlphaBlend_HDA, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransConstAlphaBlend_HDA, opa),
+                    TVP_DoAffineLoop_ARGS);
+            };
+        };
+        _stretchMethodFactory[GetRenderMethod("CopyOpaqueImage")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            return [](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchCopyOpaqueImage),
+                                tTVPAffineFunctionObject(TVPLinTransCopyOpaqueImage),
+                                TVP_DoAffineLoop_ARGS);
+            };
+        };
+        _stretchMethodFactory[GetRenderMethod("ConstAlphaBlend_d")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa =
+                static_cast<tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend_d>*>(method)->opa;
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchConstAlphaBlend_d, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransConstAlphaBlend_d, opa),
+                    TVP_DoAffineLoop_ARGS);
+            };
+        };
+        _stretchMethodFactory[GetRenderMethod("AlphaBlend")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa = static_cast<
+                tTVPRenderMethod_BltAndOpa<52, TVPAlphaBlend_HDA, TVPAlphaBlend_HDA_o>*>(method)
+                              ->opa;
+            if (opa == 255)
+            {
+                return [](TVP_AFFINE_LOOP_PARAMS)
+                {
+                    TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchAlphaBlend_HDA),
+                                    tTVPAffineFunctionObject(TVPLinTransAlphaBlend_HDA),
+                                    TVP_DoAffineLoop_ARGS);
+                };
+            }
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_HDA_o, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransAlphaBlend_HDA_o, opa),
+                    TVP_DoAffineLoop_ARGS);
+            };
+        };
+        _stretchMethodFactory[GetRenderMethod("AlphaBlend_d")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa =
+                static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAlphaBlend_d, TVPAlphaBlend_do>*>(
+                    method)
+                    ->opa;
+            if (opa == 255)
+            {
+                return [](TVP_AFFINE_LOOP_PARAMS)
+                {
+                    TVPDoAffineLoop(tTVPStretchFunctionObject(TVPSoftwareStretchAlphaBlend_d),
+                                    tTVPAffineFunctionObject(TVPSoftwareLinTransAlphaBlend_d),
+                                    TVP_DoAffineLoop_ARGS);
+                };
+            }
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_do, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransAlphaBlend_do, opa),
+                    TVP_DoAffineLoop_ARGS);
+            };
+        };
+        _stretchMethodFactory[GetRenderMethod("AdditiveAlphaBlend")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa = static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAdditiveAlphaBlend_HDA,
+                                                                 TVPAdditiveAlphaBlend_HDA_o>*>(
+                              method)
+                              ->opa;
+            if (opa == 255)
+            {
+                if (StretchType >= stFastLinear)
+                {
+                    return [](TVP_AFFINE_LOOP_PARAMS)
                     {
                         TVPDoBilinearAffineLoop(
-                            tTVPInterpStretchConstAlphaBlendFunctionObject(opa),
-                            tTVPInterpLinTransConstAlphaBlendFunctionObject(opa),
+                            tTVPInterpStretchAdditiveAlphaBlendFunctionObject(),
+                            tTVPInterpLinTransAdditiveAlphaBlendFunctionObject(),
                             TVP_DoBilinearAffineLoop_ARGS);
                     };
                 }
-                else
+                return [](TVP_AFFINE_LOOP_PARAMS)
                 {
-                    return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                 const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                 const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(tTVPStretchWithOpacityFunctionObject(
-                                            TVPStretchConstAlphaBlend_HDA, opa),
-                                        tTVPAffineWithOpacityFunctionObject(
-                                            TVPLinTransConstAlphaBlend_HDA, opa),
-                                        TVP_DoAffineLoop_ARGS);
-                    };
-                }
-            };
-            _stretchMethodFactory[GetRenderMethod("CopyOpaqueImage")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+                    TVPDoAffineLoop(
+                        tTVPStretchFunctionObject(TVPStretchAdditiveAlphaBlend_HDA),
+                        tTVPAffineFunctionObject(TVPLinTransAdditiveAlphaBlend_HDA),
+                        TVP_DoAffineLoop_ARGS);
+                };
+            }
+            if (StretchType >= stFastLinear)
             {
-                return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                          const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                          const tTVPRect& srccliprect, const tTVPRect& srcrect)
+                return [opa](TVP_AFFINE_LOOP_PARAMS)
                 {
-                    TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchCopyOpaqueImage),
-                                    tTVPAffineFunctionObject(TVPLinTransCopyOpaqueImage),
+                    TVPDoBilinearAffineLoop(
+                        tTVPInterpStretchAdditiveAlphaBlend_oFunctionObject(opa),
+                        tTVPInterpLinTransAdditiveAlphaBlend_oFunctionObject(opa),
+                        TVP_DoBilinearAffineLoop_ARGS);
+                };
+            }
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchAdditiveAlphaBlend_HDA_o, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransAdditiveAlphaBlend_HDA_o, opa),
+                    TVP_DoAffineLoop_ARGS);
+            };
+        };
+        _stretchMethodFactory[GetRenderMethod("AdditiveAlphaBlend_a")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa = static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAdditiveAlphaBlend_a,
+                                                                 TVPAdditiveAlphaBlend_ao>*>(method)
+                              ->opa;
+            if (opa == 255)
+            {
+                return [](TVP_AFFINE_LOOP_PARAMS)
+                {
+                    TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchAlphaBlend_a),
+                                    tTVPAffineFunctionObject(TVPLinTransAdditiveAlphaBlend_a),
                                     TVP_DoAffineLoop_ARGS);
                 };
-            };
-            _stretchMethodFactory[GetRenderMethod("ConstAlphaBlend_d")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+            }
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
             {
-                tjs_int opa =
-                    static_cast<tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend_d>*>(method)
-                        ->opa;
-                return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                             const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                             const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                {
-                    TVPDoAffineLoop(
-                        tTVPStretchWithOpacityFunctionObject(TVPStretchConstAlphaBlend_d, opa),
-                        tTVPAffineWithOpacityFunctionObject(TVPLinTransConstAlphaBlend_d, opa),
-                        TVP_DoAffineLoop_ARGS);
-                };
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_ao, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransAdditiveAlphaBlend_ao, opa),
+                    TVP_DoAffineLoop_ARGS);
             };
-            _stretchMethodFactory[GetRenderMethod("AlphaBlend")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
-            {
-                tjs_int opa =
-                    static_cast<
-                        tTVPRenderMethod_BltAndOpa<52, TVPAlphaBlend_HDA, TVPAlphaBlend_HDA_o>*>(
-                        method)
-                        ->opa;
-                if (opa == 255)
-                {
-                    return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                              const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                              const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchAlphaBlend_HDA),
-                                        tTVPAffineFunctionObject(TVPLinTransAlphaBlend_HDA),
-                                        TVP_DoAffineLoop_ARGS);
-                    };
-                }
-                else
-                {
-                    return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                 const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                 const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(
-                            tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_HDA_o, opa),
-                            tTVPAffineWithOpacityFunctionObject(TVPLinTransAlphaBlend_HDA_o, opa),
-                            TVP_DoAffineLoop_ARGS);
-                    };
-                }
-            };
-            _stretchMethodFactory[GetRenderMethod("AlphaBlend_d")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
-            {
-                tjs_int opa =
-                    static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAlphaBlend_d, TVPAlphaBlend_do>*>(
-                        method)
-                        ->opa;
-                if (opa == 255)
-                {
-                    return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                              const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                              const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchAlphaBlend_d),
-                                        tTVPAffineFunctionObject(TVPLinTransAlphaBlend_d),
-                                        TVP_DoAffineLoop_ARGS);
-                    };
-                }
-                else
-                {
-                    return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                 const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                 const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(
-                            tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_do, opa),
-                            tTVPAffineWithOpacityFunctionObject(TVPLinTransAlphaBlend_do, opa),
-                            TVP_DoAffineLoop_ARGS);
-                    };
-                }
-            };
-            _stretchMethodFactory[GetRenderMethod("AdditiveAlphaBlend")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
-            {
-                tjs_int opa =
-                    static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAdditiveAlphaBlend_HDA,
-                                                           TVPAdditiveAlphaBlend_HDA_o>*>(method)
-                        ->opa;
-                if (opa == 255)
-                {
-                    if (TVP_BILINEAR_FORCE_COND || StretchType >= stFastLinear)
-                    {
-                        return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                  const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                  const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                        {
-                            TVPDoBilinearAffineLoop(
-                                tTVPInterpStretchAdditiveAlphaBlendFunctionObject(),
-                                tTVPInterpLinTransAdditiveAlphaBlendFunctionObject(),
-                                TVP_DoBilinearAffineLoop_ARGS);
-                        };
-                    }
-                    else
-                    {
-                        return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                  const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                  const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                        {
-                            TVPDoAffineLoop(
-                                tTVPStretchFunctionObject(TVPStretchAdditiveAlphaBlend_HDA),
-                                tTVPAffineFunctionObject(TVPLinTransAdditiveAlphaBlend_HDA),
-                                TVP_DoAffineLoop_ARGS);
-                        };
-                    }
-                }
-                else
-                {
-                    if (TVP_BILINEAR_FORCE_COND || StretchType >= stFastLinear)
-                    {
-                        return
-                            [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                  const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                  const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                        {
-                            TVPDoBilinearAffineLoop(
-                                tTVPInterpStretchAdditiveAlphaBlend_oFunctionObject(opa),
-                                tTVPInterpLinTransAdditiveAlphaBlend_oFunctionObject(opa),
-                                TVP_DoBilinearAffineLoop_ARGS);
-                        };
-                    }
-                    else
-                    {
-                        return
-                            [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                  const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                  const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                        {
-                            TVPDoAffineLoop(tTVPStretchWithOpacityFunctionObject(
-                                                TVPStretchAdditiveAlphaBlend_HDA_o, opa),
-                                            tTVPAffineWithOpacityFunctionObject(
-                                                TVPLinTransAdditiveAlphaBlend_HDA_o, opa),
-                                            TVP_DoAffineLoop_ARGS);
-                        };
-                    }
-                }
-            };
-            _stretchMethodFactory[GetRenderMethod("AdditiveAlphaBlend_a")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
-            {
-                tjs_int opa =
-                    static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAdditiveAlphaBlend_a,
-                                                           TVPAdditiveAlphaBlend_ao>*>(method)
-                        ->opa;
-                if (opa == 255)
-                {
-                    return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                              const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                              const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchAlphaBlend_a),
-                                        tTVPAffineFunctionObject(TVPLinTransAdditiveAlphaBlend_a),
-                                        TVP_DoAffineLoop_ARGS);
-                    };
-                }
-                else
-                {
-                    return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                 const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                 const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(
-                            tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_ao, opa),
-                            tTVPAffineWithOpacityFunctionObject(TVPLinTransAdditiveAlphaBlend_ao,
-                                                                opa),
-                            TVP_DoAffineLoop_ARGS);
-                    };
-                }
-            };
-            _stretchMethodFactory[GetRenderMethod("AlphaBlend_a")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
-            {
-                tjs_int opa =
-                    static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAlphaBlend_a, TVPAlphaBlend_ao>*>(
-                        method)
-                        ->opa;
-                if (opa == 255)
-                {
-                    return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                              const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                              const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchAlphaBlend_a),
-                                        tTVPAffineFunctionObject(TVPLinTransAlphaBlend_a),
-                                        TVP_DoAffineLoop_ARGS);
-                    };
-                }
-                else
-                {
-                    return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                                 const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                                 const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                    {
-                        TVPDoAffineLoop(
-                            tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_ao, opa),
-                            tTVPAffineWithOpacityFunctionObject(TVPLinTransAlphaBlend_ao, opa),
-                            TVP_DoAffineLoop_ARGS);
-                    };
-                }
-            };
-            _stretchMethodFactory[GetRenderMethod("ConstAlphaBlend_a")] =
-                [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
-            {
-                tjs_int opa =
-                    static_cast<tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend_a>*>(method)
-                        ->opa;
-                return [opa](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                             const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                             const tTVPRect& srccliprect, const tTVPRect& srcrect)
-                {
-                    TVPDoAffineLoop(
-                        tTVPStretchWithOpacityFunctionObject(TVPStretchConstAlphaBlend_a, opa),
-                        tTVPAffineWithOpacityFunctionObject(TVPLinTransConstAlphaBlend_a, opa),
-                        TVP_DoAffineLoop_ARGS);
-                };
-            };
-        }
-        auto it = _stretchMethodFactory.find(method);
-        if (_stretchMethodFactory.end() != it)
-            return it->second(method);
-        return [](tjs_int sxs, tjs_int sys, tjs_uint8* dest, tjs_int l, tjs_int len,
-                  const tjs_uint8* src, tjs_int srcpitch, tjs_int sxl, tjs_int syl,
-                  const tTVPRect& srccliprect, const tTVPRect& srcrect)
-        {
-            TVPDoBilinearAffineLoop(tTVPInterpStretchCopyFunctionObject(),
-                                    tTVPInterpLinTransCopyFunctionObject(),
-                                    TVP_DoBilinearAffineLoop_ARGS);
         };
+        _stretchMethodFactory[GetRenderMethod("AlphaBlend_a")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa =
+                static_cast<tTVPRenderMethod_BltAndOpa<52, TVPAlphaBlend_a, TVPAlphaBlend_ao>*>(
+                    method)
+                    ->opa;
+            if (opa == 255)
+            {
+                return [](TVP_AFFINE_LOOP_PARAMS)
+                {
+                    TVPDoAffineLoop(tTVPStretchFunctionObject(TVPStretchAlphaBlend_a),
+                                    tTVPAffineFunctionObject(TVPLinTransAlphaBlend_a),
+                                    TVP_DoAffineLoop_ARGS);
+                };
+            }
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchAlphaBlend_ao, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransAlphaBlend_ao, opa),
+                    TVP_DoAffineLoop_ARGS);
+            };
+        };
+        _stretchMethodFactory[GetRenderMethod("ConstAlphaBlend_a")] =
+            [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
+        {
+            tjs_int opa =
+                static_cast<tTVPRenderMethod_BltWithOpa<59, TVPConstAlphaBlend_a>*>(method)->opa;
+            return [opa](TVP_AFFINE_LOOP_PARAMS)
+            {
+                TVPDoAffineLoop(
+                    tTVPStretchWithOpacityFunctionObject(TVPStretchConstAlphaBlend_a, opa),
+                    tTVPAffineWithOpacityFunctionObject(TVPLinTransConstAlphaBlend_a, opa),
+                    TVP_DoAffineLoop_ARGS);
+            };
+        };
+    }
+
+    // Looks up the 16.16 row loop for a render method. Returns false when the
+    // method has no fixed-point stretch kernel.
+    bool GetStretchFunction(tTVPRenderMethod_Software* method, TAffuncFunc& result)
+    {
+        if (_stretchMethodFactory.empty())
+            BuildStretchMethodFactory();
+        auto it = _stretchMethodFactory.find(method);
+        if (it == _stretchMethodFactory.end())
+            return false;
+        result = it->second(method);
+        return true;
     }
 
     // src x dst -> tar
@@ -3660,17 +2939,15 @@ public:
                                   const tRenderTexQuadArray& textures) override
     {
         ++_drawCount;
-        assert(textures.size() == 1);
-        // 实际上InternalAffineBlt并没有处理任意射影变换的能力
-        assert(nTriangles == 2 && CheckQuad(pttar) && CheckTextureQuad(textures));
-        for (int i = 0; i < textures.size(); ++i)
-        {
-            textures[i].first->GetScanLineForRead(0); // prepare pixel data for compressed texture
-        }
+        if (!method || !target || textures.size() != 1 || nTriangles != 2)
+            return;
         iTVPTexture2D* dst = target;
         const tTVPPointD* dstpt = pttar;
         iTVPTexture2D* src = textures[0].first;
         const tTVPPointD* srcpt = textures[0].second;
+        if (!src)
+            return;
+        src->GetScanLineForRead(0); // prepare pixel data for compressed texture
 
         bool isSrcRect =
             isDoubleEqual(srcpt[0].y, srcpt[1].y) && isDoubleEqual(srcpt[1].x, srcpt[5].x) &&
@@ -3678,105 +2955,71 @@ public:
         bool isDstRect =
             isDoubleEqual(dstpt[0].y, dstpt[1].y) && isDoubleEqual(dstpt[1].x, dstpt[5].x) &&
             isDoubleEqual(dstpt[0].x, dstpt[2].x) && isDoubleEqual(dstpt[2].y, dstpt[5].y);
+        bool isDstParallelogram =
+            isDoubleEqual(dstpt[1].x, dstpt[3].x) && isDoubleEqual(dstpt[1].y, dstpt[3].y) &&
+            isDoubleEqual(dstpt[2].x, dstpt[4].x) && isDoubleEqual(dstpt[2].y, dstpt[4].y) &&
+            isDoubleEqual(dstpt[5].x, dstpt[1].x - dstpt[0].x + dstpt[2].x) &&
+            isDoubleEqual(dstpt[5].y, dstpt[1].y - dstpt[0].y + dstpt[2].y);
 
-        while (isSrcRect && isDstRect)
+        if (isSrcRect && isDstParallelogram)
         {
-            tTVPRect dstrect(dstpt[0].x, dstpt[0].y, dstpt[5].x, dstpt[5].y);
-            tTVPRect refrect(srcpt[0].x, srcpt[0].y, srcpt[5].x, srcpt[5].y);
-            if (dstrect.left > dstrect.right || dstrect.top > dstrect.bottom ||
-                refrect.left > refrect.right || refrect.top > refrect.bottom)
-                break;
-            const tTVPRect& cr = rcclip;
+            tTVPRect rc;
+            rc.top = srcpt[1].y;
+            rc.right = srcpt[1].x;
+            rc.left = srcpt[2].x;
+            rc.bottom = srcpt[2].y;
 
-            if (refrect.right < refrect.left && dstrect.right < dstrect.left)
+            TAffuncFunc affineloop;
+            if (dst->GetFormat() == TVPTextureFormat::RGBA &&
+                src->GetFormat() == TVPTextureFormat::RGBA &&
+                GetStretchFunction(static_cast<tTVPRenderMethod_Software*>(method), affineloop))
             {
-                std::swap(refrect.left, refrect.right);
-                std::swap(dstrect.left, dstrect.right);
-            }
-            if (refrect.bottom < refrect.top && dstrect.bottom < dstrect.top)
-            {
-                std::swap(refrect.bottom, refrect.top);
-                std::swap(dstrect.bottom, dstrect.top);
-            }
-            tTVPRect rcdest;
-            if (!TVPIntersectRect(&rcdest, cr, dstrect))
+                // All affine/stretch cases (axis-aligned, mirrored, rotated,
+                // sheared) go through the 16.16 fixed-point quad rasterizer.
+                InternalAffineQuadBlt(rcclip, rc, rc, src, dst, dstpt, affineloop);
                 return;
+            }
 
-            tjs_int dw = dstrect.get_width(), dh = dstrect.get_height();
-            tjs_int rw = refrect.get_width(), rh = refrect.get_height();
-
-            if (rcdest.left > dstrect.left)
+            // No 16.16 kernel for this method: axis-aligned rects still use
+            // the regular rect path.
+            if (isDstRect)
             {
-                refrect.left += (float)rw / dw * (rcdest.left - dstrect.left);
+                tTVPRect dstrect(dstpt[0].x, dstpt[0].y, dstpt[5].x, dstpt[5].y);
+                tTVPRect refrect(srcpt[0].x, srcpt[0].y, srcpt[5].x, srcpt[5].y);
+                if (dstrect.left <= dstrect.right && dstrect.top <= dstrect.bottom &&
+                    refrect.left <= refrect.right && refrect.top <= refrect.bottom)
+                {
+                    tTVPRect rcdest;
+                    if (TVPIntersectRect(&rcdest, rcclip, dstrect))
+                    {
+                        tjs_int dw = dstrect.get_width(), dh = dstrect.get_height();
+                        tjs_int rw = refrect.get_width(), rh = refrect.get_height();
+                        if (rcdest.left > dstrect.left)
+                            refrect.left += (float)rw / dw * (rcdest.left - dstrect.left);
+                        if (rcdest.right < dstrect.right)
+                            refrect.right -= (float)rw / dw * (dstrect.right - rcdest.right);
+                        if (rcdest.top > dstrect.top)
+                            refrect.top += (float)rh / dh * (rcdest.top - dstrect.top);
+                        if (rcdest.bottom < dstrect.bottom)
+                            refrect.bottom -= (float)rh / dh * (dstrect.bottom - rcdest.bottom);
+                        OperateRect(method, dst, rcdest, src, refrect);
+                    }
+                    return;
+                }
             }
-            if (rcdest.right < dstrect.right)
-            {
-                refrect.right -= (float)rw / dw * (dstrect.right - rcdest.right);
-            }
-            if (rcdest.top > dstrect.top)
-            {
-                refrect.top += (float)rh / dh * (rcdest.top - dstrect.top);
-            }
-            if (rcdest.bottom < dstrect.bottom)
-            {
-                refrect.bottom -= (float)rh / dh * (dstrect.bottom - rcdest.bottom);
-            }
-            OperateRect(method, target, rcdest, src, refrect);
-            return;
         }
 
-        if (isSrcRect && isDstRect) // 使用InternalAffineBlt路径
-        {
-            TAffuncFunc affineloop =
-                GetStretchFunction(static_cast<tTVPRenderMethod_Software*>(method));
-
-            tjs_int taskNum = TVPGetThreadNum();
-            if (taskNum > nTriangles)
-                taskNum = nTriangles;
-            TVPExecThreadTask(taskNum,
-                                [&](int n)
-                                {
-                                    int begin = nTriangles * n / taskNum,
-                                        end = nTriangles * (n + 1) / taskNum;
-                                    for (int i = begin; i < end; ++i)
-                                    {
-                                        bool nrot = i & 1;
-                                        const tTVPPointD* pt = srcpt + 3 * i;
-                                        // TODO check srcpt in square
-                                        tTVPRect rc;
-                                        if (nrot)
-                                        { // rt, lb, rb
-                                            rc.top = pt[0].y;
-                                            rc.right = pt[0].x;
-                                            rc.left = pt[1].x;
-                                            rc.bottom = pt[1].y;
-                                        }
-                                        else
-                                        { // lt, rt, lb
-                                            rc.top = pt[1].y;
-                                            rc.right = pt[1].x;
-                                            rc.left = pt[2].x;
-                                            rc.bottom = pt[2].y;
-                                        }
-                                        InternalAffineBlt(rcclip, rc, rc, src, dst, dstpt + 3 * i,
-                                                        !nrot, affineloop);
-                                    }
-                                });
-            return;
-        }
-
-        const uint8_t* sdata;
+        // General quad fallback: warp with inverse perspective into a temporary
+        // texture covering rcclip, then composite it 1:1.
         int spitch = src->GetPitch();
-        sdata = (const uint8_t*)src->GetPixelData();
-
-        // upper-left, upper-right, bottom-right, bottom-left
-        double pts_src_x[4] = { srcpt[0].x, srcpt[1].x + 1, srcpt[5].x + 1, srcpt[2].x };
-        double pts_src_y[4] = { srcpt[0].y, srcpt[1].y, srcpt[5].y + 1, srcpt[2].y + 1 };
-        double pts_dst_x[4] = { dstpt[0].x - rcclip.left, dstpt[1].x - rcclip.left, dstpt[5].x - rcclip.left, dstpt[2].x - rcclip.left };
-        double pts_dst_y[4] = { dstpt[0].y - rcclip.top, dstpt[1].y - rcclip.top, dstpt[5].y - rcclip.top, dstpt[2].y - rcclip.top };
-
+        const uint8_t* sdata = (const uint8_t*)src->GetPixelData();
+        double pts_src_x[4] = {srcpt[0].x, srcpt[1].x + 1, srcpt[5].x + 1, srcpt[2].x};
+        double pts_src_y[4] = {srcpt[0].y, srcpt[1].y, srcpt[5].y + 1, srcpt[2].y + 1};
+        double pts_dst_x[4] = {dstpt[0].x - rcclip.left, dstpt[1].x - rcclip.left,
+                               dstpt[5].x - rcclip.left, dstpt[2].x - rcclip.left};
+        double pts_dst_y[4] = {dstpt[0].y - rcclip.top, dstpt[1].y - rcclip.top,
+                               dstpt[5].y - rcclip.top, dstpt[2].y - rcclip.top};
         int src_img_w = src->GetWidth(), src_img_h = src->GetHeight();
-        // Track original source data pointer for src_img reference
         if (isSrcRect)
         {
             tTVPRect rcsrc(0x7FFFFFFF, 0x7FFFFFFF, -1, -1);
@@ -3806,38 +3049,18 @@ public:
             src_img_w = rcsrc.get_width();
             src_img_h = rcsrc.get_height();
         }
-
         int dst_img_w = rcclip.get_width();
         int dst_img_h = rcclip.get_height();
         size_t dstPitch = (dst_img_w * 4 + 7) & ~7;
         uint8_t* dstData = new uint8_t[dstPitch * dst_img_h];
-
-        if (isSrcRect && checkQuadSquared(dstpt))
-        {
-            double affineMat[6];
-            double srcXA[3] = { pts_src_x[0], pts_src_x[1], pts_src_x[2] };
-            double srcYA[3] = { pts_src_y[0], pts_src_y[1], pts_src_y[2] };
-            double dstXA[3] = { pts_dst_x[0], pts_dst_x[1], pts_dst_x[2] };
-            double dstYA[3] = { pts_dst_y[0], pts_dst_y[1], pts_dst_y[2] };
-            TVPImageUtils::GetAffineTransform(srcXA, srcYA, dstXA, dstYA, affineMat);
-            TVPImageUtils::WarpAffineRGBA(
-                sdata, src_img_w, src_img_h, spitch,
-                dstData, dst_img_w, dst_img_h, (int)dstPitch,
-                affineMat, stretchMode[StretchType]);
-        }
-        else
-        {
-            double perspMat[8];
-            TVPImageUtils::GetPerspectiveTransform(pts_src_x, pts_src_y, pts_dst_x, pts_dst_y, perspMat);
-            TVPImageUtils::WarpPerspectiveRGBA(
-                sdata, src_img_w, src_img_h, spitch,
-                dstData, dst_img_w, dst_img_h, (int)dstPitch,
-                perspMat, stretchMode[StretchType]);
-        }
-
-        iTVPTexture2D* tmp =
-            new tTVPSoftwareTexture2D_static(dstData, (int)dstPitch, dst_img_w,
-                                                dst_img_h, TVPTextureFormat::RGBA);
+        double perspMat[8];
+        TVPImageUtils::GetPerspectiveTransform(pts_src_x, pts_src_y, pts_dst_x, pts_dst_y,
+                                               perspMat);
+        TVPImageUtils::WarpPerspectiveRGBA(sdata, src_img_w, src_img_h, spitch, dstData, dst_img_w,
+                                           dst_img_h, (int)dstPitch, perspMat,
+                                           stretchMode[StretchType]);
+        iTVPTexture2D* tmp = new tTVPSoftwareTexture2D_static(dstData, (int)dstPitch, dst_img_w,
+                                                              dst_img_h, TVPTextureFormat::RGBA);
         tTVPRect rc(0, 0, dst_img_w, dst_img_h);
         ((tTVPRenderMethod_Software*)method)
             ->DoRender(target, rcclip, target, rcclip, tmp, rc, nullptr, rc);
@@ -3845,21 +3068,6 @@ public:
         delete[] dstData;
     }
 
-    static inline tjs_int floor_16(tjs_int x)
-    {
-        // take floor of 16.16 fixed-point format
-        return (x >> 16) - (x < 0);
-    }
-    static inline tjs_int div_16(tjs_int x, tjs_int y)
-    {
-        // return x * 65536 / y
-        return (tjs_int)((tjs_int64)x * 65536 / y);
-    }
-    static inline tjs_int mul_16(tjs_int x, tjs_int y)
-    {
-        // return x * y / 65536
-        return (tjs_int)((tjs_int64)x * y / 65536);
-    }
     typedef TVP_GL_FUNC_PTR_DECL(
         void,
         tTVPStretchFunction,
@@ -4446,41 +3654,51 @@ public:
         }
     };
 
-    int InternalAffineBlt(/*CopyBitmapParam *param,*/ tTVPRect destrect,
-                          tTVPRect refrect,
-                          tTVPRect srcrect,
-                          iTVPTexture2D* _src,
-                          iTVPTexture2D* dst,
-                          const tTVPPointD* points_in,
-                          bool rot,
-                          const TAffuncFunc& affineloop)
+    // Rasterizes `refrect` (source pixels) onto a destination parallelogram
+    // given by q[0..2] = destination corners of the source rect TL/TR/BL
+    // (BR = q[1] - q[0] + q[2]). Source sampling uses 16.16 fixed-point
+    // stepping: one span per destination scanline, each row handed to the
+    // method's row loop (nearest or bilinear).
+    int InternalAffineQuadBlt(tTVPRect destrect,
+                              tTVPRect refrect,
+                              tTVPRect srcrect,
+                              iTVPTexture2D* _src,
+                              iTVPTexture2D* dst,
+                              const tTVPPointD* q,
+                              const TAffuncFunc& affineloop)
     {
-        // tTVPRect destrect = param->DestRect;
         int sw = _src->GetWidth(), sh = _src->GetHeight();
         int dw = dst->GetWidth(), dh = dst->GetHeight();
-
-        // check source rectangle
         if (refrect.left >= refrect.right || refrect.top >= refrect.bottom)
             return 1;
         if (refrect.left < 0 || refrect.top < 0 || refrect.right > sw || refrect.bottom > sh)
             TVPThrowExceptionMessage(TVPOutOfRectangle);
 
-        // multiply source rectangle points by 65536 (16.16
-        // fixed-point) note that each pixel has actually 1.0 x 1.0
-        // size eg. a pixel at 0,0 may have (-0.5, -0.5) - (0.5, 0.5)
-        // area
-        refrect.left = refrect.left * 65536 - 32768;
-        refrect.top = refrect.top * 65536 - 32768;
-        refrect.right = refrect.right * 65536 - 32768;
-        refrect.bottom = refrect.bottom * 65536 - 32768;
+        double p0x = q[0].x, p0y = q[0].y;
+        double p1x = q[1].x, p1y = q[1].y;
+        double p2x = q[2].x, p2y = q[2].y;
+        double p3x = p1x - p0x + p2x;
+        double p3y = p1y - p0y + p2y;
 
-        // create point list in fixed point real format
-        tTVPPoint points[3];
-        for (tjs_int i = 0; i < 3; i++)
-            points[i].x = (int)(points_in[i].x * 65536),
-            points[i].y = (int)(points_in[i].y * 65536);
+        double e1x = p1x - p0x, e1y = p1y - p0y;
+        double e2x = p2x - p0x, e2y = p2y - p0y;
+        double det = e1x * e2y - e2x * e1y;
+        if (det > -1e-9 && det < 1e-9)
+            return 0; // degenerate (zero-area) destination quad
 
-        // check destination rectangle
+        double W = (double)(refrect.right - refrect.left);
+        double H = (double)(refrect.bottom - refrect.top);
+        // Inverse affine: destination pixel center -> source corner-space coord.
+        double inv_ux = e2y * W / det;  // d(src_x)/d(dest_x)
+        double inv_uy = -e2x * W / det; // d(src_x)/d(dest_y)
+        double inv_vx = -e1y * H / det; // d(src_y)/d(dest_x)
+        double inv_vy = e1x * H / det;  // d(src_y)/d(dest_y)
+        double src_x0 = (double)refrect.left - 0.5 - (inv_ux * p0x + inv_uy * p0y);
+        double src_y0 = (double)refrect.top - 0.5 - (inv_vx * p0x + inv_vy * p0y);
+
+        tjs_int sxs = (tjs_int)(inv_ux * 65536.0);
+        tjs_int sys = (tjs_int)(inv_vx * 65536.0);
+
         if (destrect.left < 0)
             destrect.left = 0;
         if (destrect.top < 0)
@@ -4489,396 +3707,138 @@ public:
             destrect.right = dw;
         if (destrect.bottom > dh)
             destrect.bottom = dh;
-
         if (destrect.left >= destrect.right || destrect.top >= destrect.bottom)
-            return 1; // not drawable
+            return 1;
 
-        // vertex points
-        tjs_int points_x[3];
-        tjs_int points_y[3];
+        double ymin = p0y, ymax = p0y;
+        if (p1y < ymin) ymin = p1y;
+        if (p1y > ymax) ymax = p1y;
+        if (p2y < ymin) ymin = p2y;
+        if (p2y > ymax) ymax = p2y;
+        if (p3y < ymin) ymin = p3y;
+        if (p3y > ymax) ymax = p3y;
+        tjs_int ystart = (tjs_int)std::ceil(ymin - 1e-6);
+        tjs_int yend = (tjs_int)std::ceil(ymax - 1e-6);
+        if (ystart < destrect.top)
+            ystart = destrect.top;
+        if (yend > destrect.bottom)
+            yend = destrect.bottom;
+        if (ystart >= yend)
+            return 0;
 
-        // check each vertex and find
-        // most-top/most-bottom/most-left/most-right points
-        tjs_int scanlinestart, scanlineend; // most-top/most-bottom
-        tjs_int leftlimit, rightlimit;      // most-left/most-right
-
-        // - upper-left (p0)
-        if (rot)
-        {
-            points_x[0] = points[0].x;
-            points_y[0] = points[0].y;
-            points_x[1] = points[1].x;
-            points_y[1] = points[1].y;
-            points_y[2] = points[2].y;
-            points_x[2] = points[2].x;
-        }
+        tTVPRect srccliprect;
+        if (StretchType & stRefNoClip)
+            srccliprect.left = 0, srccliprect.top = 0, srccliprect.right = sw,
+            srccliprect.bottom = sh;
         else
-        {
-            points_x[0] = points[0].x;
-            points_y[0] = points[0].y;
-            points_x[1] = points[1].x;
-            points_y[1] = points[1].y;
-            points_y[2] = points[2].y;
-            points_x[2] = points[2].x;
-        }
-        leftlimit = points_x[0];
-        rightlimit = points_x[0];
-        scanlinestart = points_y[0];
-        scanlineend = points_y[0];
-
-        // - upper-right (p1)
-        if (leftlimit > points_x[1])
-            leftlimit = points_x[1];
-        if (rightlimit < points_x[1])
-            rightlimit = points_x[1];
-        if (scanlinestart > points_y[1])
-            scanlinestart = points_y[1];
-        if (scanlineend < points_y[1])
-            scanlineend = points_y[1];
-
-        // - bottom-right (p2)
-        if (leftlimit > points_x[2])
-            leftlimit = points_x[2];
-        if (rightlimit < points_x[2])
-            rightlimit = points_x[2];
-        if (scanlinestart > points_y[2])
-            scanlinestart = points_y[2];
-        if (scanlineend < points_y[2])
-            scanlineend = points_y[2];
-
-        // rough check destrect intersections
-        if (floor_16(leftlimit) >= destrect.right)
-            return 0;
-        if (floor_16(rightlimit) < destrect.left)
-            return 0;
-        if (floor_16(scanlinestart) >= destrect.bottom)
-            return 0;
-        if (floor_16(scanlineend) < destrect.top)
-            return 0;
-
-        // compute sxstep and systep (step count for source image)
-        tjs_int sxstep, systep;
-        double dv01x;
-        double dv01y;
-        double dv02x;
-        double dv02y;
-        if (rot)
-        {
-            dv01x = (points[1].x - points[0].x) * (1.0 / 65536.0);
-            dv01y = (points[1].y - points[0].y) * (1.0 / 65536.0);
-            dv02x = (points[2].x - points[0].x) * (1.0 / 65536.0);
-            dv02y = (points[2].y - points[0].y) * (1.0 / 65536.0);
-        }
-        else
-        {
-            dv01x = (points[2].x - points[1].x) * (1.0 / 65536.0);
-            dv01y = (points[2].y - points[1].y) * (1.0 / 65536.0);
-            dv02x = (points[2].x - points[0].x) * (1.0 / 65536.0);
-            dv02y = (points[2].y - points[0].y) * (1.0 / 65536.0);
-        }
-        {
-            double x01, x02, s01, s02;
-
-            if (dv01y == 0.0)
-            {
-                sxstep = (tjs_int)((refrect.right - refrect.left) / dv01x);
-                systep = 0;
-            }
-            else if (dv01y == 0.0)
-            {
-                sxstep = 0;
-                systep = (tjs_int)((refrect.bottom - refrect.top) / dv02x);
-            }
-            else
-            {
-                x01 = dv01x / dv01y;
-                s01 = (refrect.right - refrect.left) / dv01y;
-
-                x02 = dv02x / dv02y;
-                s02 = (refrect.top - refrect.bottom) / dv02y;
-
-                double len = x01 - x02;
-
-                sxstep = (tjs_int)(s01 / len);
-                systep = (tjs_int)(s02 / len);
-            }
-        }
-
-        // prepare to transform...
-        tjs_int yc = (scanlinestart + 32768) / 65536;
-        tjs_int yclim = (scanlineend + 32768) / 65536;
-
-        if (destrect.top > yc)
-            yc = destrect.top;
-        if (destrect.bottom <= yclim)
-            yclim = destrect.bottom - 1;
-        if (yc >= destrect.bottom || yclim < 0)
-            return 0; // not drawable
+            srccliprect = srcrect;
 
         tjs_int destpitch = dst->GetPitch();
         tjs_int srcpitch = _src->GetPitch();
-        tjs_uint8* dest = (tjs_uint8*)dst->GetScanLineForWrite(yc);
+        tjs_uint8* dest0 = (tjs_uint8*)dst->GetScanLineForWrite(ystart);
         const tjs_uint8* src = (const tjs_uint8*)_src->GetScanLineForRead(0);
+        if (!dest0 || !src)
+            return 0;
 
-        tTVPBBStretchType mode = /*param->mode*/ StretchType;
-        tTVPBBStretchType type = (tTVPBBStretchType)(mode & stTypeMask);
-        // tTVPBBBltMethod method = param->method;
-        //  make srccliprect
-        tTVPRect srccliprect;
-        if (mode & stRefNoClip)
-            srccliprect.left = 0, srccliprect.top = 0, srccliprect.right = sw,
-            srccliprect.bottom = sh; // no clip; all the bitmap will be the source
-        else
-            srccliprect = srcrect; // clip; the source is limited to
-            // the source rectangle
-
-        // process per a line
-        tjs_int mostupper = -1;
-        tjs_int mostbottom = -1;
-        bool firstline = true;
-
-        tjs_int w = destrect.right - destrect.left;
-        tjs_int h = destrect.bottom - destrect.top;
-
-        // bool clear = param->clear, hda = param->hda;
-        // tjs_uint32 clearcolor = param->clearcolor
-        tjs_int opa = 255 /*param->opa*/;
-
-        yc = yc * 65536;
-        yclim = yclim * 65536;
-        for (; yc <= yclim; yc += 65536, dest += destpitch)
+        struct Edge
         {
-            // transfer a line
-
-            // skip out-of-range lines
-            tjs_int yl = yc;
-            if (yl < scanlinestart)
-                continue;
-            if (yl >= scanlineend)
-                continue;
-
-            // actual write line
-            tjs_int y = (yc + 32768) / 65536;
-
-            // find line intersection
-            // line codes are:
-            // p0 .. p1  : 0
-            // p1 .. p2  : 1
-            // p2 .. p3  : 2
-            // p3 .. p0  : 3
-            tjs_int line_code0, line_code1;
-            tjs_int where0, where1;
-            tjs_int where, code;
-
-            for (code = 0; code < 3; code++)
+            double x0, y0, dxdy, ymin, ymax;
+            double hx0, hx1;
+            bool horiz;
+        };
+        const double qx[4] = {p0x, p1x, p3x, p2x}; // TL, TR, BR, BL
+        const double qy[4] = {p0y, p1y, p3y, p2y};
+        Edge edges[4];
+        for (int i = 0; i < 4; i++)
+        {
+            int j = (i + 1) & 3;
+            double x0 = qx[i], y0 = qy[i], x1 = qx[j], y1 = qy[j];
+            Edge& e = edges[i];
+            e.x0 = x0;
+            e.y0 = y0;
+            if (y0 == y1)
             {
-                tjs_int ip0 = code;
-                tjs_int ip1 = (code + 1) % 3;
-                if (points_y[ip0] == yl && points_y[ip1] == yl)
-                {
-                    where = points_x[ip1] > points_x[ip0] ? 0 : 65536;
-                    code += 6;
-                    break;
-                }
-            }
-            if (code < 6)
-            {
-                for (code = 0; code < 3; code++)
-                {
-                    tjs_int ip0 = code;
-                    tjs_int ip1 = (code + 1) % 3;
-                    if (points_y[ip0] <= yl && points_y[ip1] > yl)
-                    {
-                        where = div_16(yl - points_y[ip0], points_y[ip1] - points_y[ip0]);
-                        break;
-                    }
-                    else if (points_y[ip0] > yl && points_y[ip1] <= yl)
-                    {
-                        where = div_16(points_y[ip0] - yl, points_y[ip0] - points_y[ip1]);
-                        break;
-                    }
-                }
-            }
-            line_code0 = code;
-            where0 = where;
-
-            if (line_code0 < 3)
-            {
-                for (code = 0; code < 3; code++)
-                {
-                    if (code == line_code0)
-                        continue;
-                    tjs_int ip0 = code;
-                    tjs_int ip1 = (code + 1) % 3;
-                    if (points_y[ip0] == yl && points_y[ip1] == yl)
-                    {
-                        where = points_x[ip1] > points_x[ip0] ? 0 : 65536;
-                        break;
-                    }
-                    else if (points_y[ip0] <= yl && points_y[ip1] > yl)
-                    {
-                        where = div_16(yl - points_y[ip0], points_y[ip1] - points_y[ip0]);
-                        break;
-                    }
-                    else if (points_y[ip0] > yl && points_y[ip1] <= yl)
-                    {
-                        where = div_16(points_y[ip0] - yl, points_y[ip0] - points_y[ip1]);
-                        break;
-                    }
-                }
-                line_code1 = code;
-                where1 = where;
+                e.horiz = true;
+                e.dxdy = 0.0;
+                e.ymin = e.ymax = y0;
+                e.hx0 = x0 < x1 ? x0 : x1;
+                e.hx1 = x0 < x1 ? x1 : x0;
             }
             else
             {
-                line_code0 %= 3;
-                line_code1 = line_code0;
-                where1 = 65536 - where0;
+                e.horiz = false;
+                e.dxdy = (x1 - x0) / (y1 - y0);
+                e.ymin = y0 < y1 ? y0 : y1;
+                e.ymax = y0 < y1 ? y1 : y0;
+                e.hx0 = e.hx1 = 0.0;
             }
+        }
 
-            // compute intersection point
-            tjs_int ll, rr, sxl, syl, sxr, syr;
-            if (rot)
+        auto draw_rows = [&](tjs_int rowBegin, tjs_int rowEnd)
+        {
+            tjs_uint8* dest = dest0 + (size_t)(rowBegin - ystart) * destpitch;
+            for (tjs_int y = rowBegin; y < rowEnd; y++, dest += destpitch)
             {
-                switch (line_code0)
+                double yy = (double)y;
+                double xmin = 1e30, xmax = -1e30;
+                for (int i = 0; i < 4; i++)
                 {
-                    case 0:
-                        ll = mul_16(points_x[1] - points_x[0], where0) + points_x[0];
-                        sxl = mul_16(refrect.right - refrect.left, where0) + refrect.left;
-                        syl = refrect.top;
-                        break;
-                    case 1:
-                        ll = mul_16(points_x[2] - points_x[1], where0) + points_x[1];
-                        sxl = mul_16(refrect.left - refrect.right, where0) + refrect.right;
-                        syl = mul_16(refrect.bottom - refrect.top, where0) + refrect.top;
-                        break;
-                    case 2:
-                        ll = mul_16(points_x[0] - points_x[2], where0) + points_x[2];
-                        sxl = refrect.left;
-                        syl = mul_16(refrect.top - refrect.bottom, where0) + refrect.bottom;
-                        break;
+                    const Edge& e = edges[i];
+                    if (e.horiz)
+                    {
+                        if (yy == e.y0)
+                        {
+                            if (e.hx0 < xmin)
+                                xmin = e.hx0;
+                            if (e.hx1 > xmax)
+                                xmax = e.hx1;
+                        }
+                    }
+                    else if (yy >= e.ymin && yy <= e.ymax)
+                    {
+                        double xi = e.x0 + (yy - e.y0) * e.dxdy;
+                        if (xi < xmin)
+                            xmin = xi;
+                        if (xi > xmax)
+                            xmax = xi;
+                    }
                 }
-                switch (line_code1)
-                {
-                    case 0:
-                        rr = mul_16(points_x[1] - points_x[0], where1) + points_x[0];
-                        sxr = mul_16(refrect.right - refrect.left, where1) + refrect.left;
-                        syr = refrect.top;
-                        break;
-                    case 1:
-                        rr = mul_16(points_x[2] - points_x[1], where1) + points_x[1];
-                        sxr = mul_16(refrect.left - refrect.right, where1) + refrect.right;
-                        syr = mul_16(refrect.bottom - refrect.top, where1) + refrect.top;
-                        break;
-                    case 2:
-                        rr = mul_16(points_x[0] - points_x[2], where1) + points_x[2];
-                        sxr = refrect.left;
-                        syr = mul_16(refrect.top - refrect.bottom, where1) + refrect.bottom;
-                        break;
-                }
+                if (!(xmin < xmax))
+                    continue;
+                tjs_int l = (tjs_int)std::ceil(xmin - 1e-6);
+                tjs_int r = (tjs_int)std::ceil(xmax - 1e-6);
+                if (l < destrect.left)
+                    l = destrect.left;
+                if (r > destrect.right)
+                    r = destrect.right;
+                if (l >= r)
+                    continue;
+                double sx = src_x0 + inv_ux * (double)l + inv_uy * yy;
+                double sy = src_y0 + inv_vx * (double)l + inv_vy * yy;
+                tjs_int sxl = (tjs_int)(sx * 65536.0);
+                tjs_int syl = (tjs_int)(sy * 65536.0);
+                affineloop(sxs, sys, dest, l, r - l, src, srcpitch, sxl, syl, srccliprect,
+                           srcrect);
             }
-            else
-            {
-                switch (line_code0)
-                {
-                    case 0:
-                        ll = mul_16(points_x[1] - points_x[0], where0) + points_x[0];
-                        sxl = mul_16(refrect.left - refrect.right, where0) + refrect.right;
-                        syl = mul_16(refrect.bottom - refrect.top, where0) + refrect.top;
-                        break;
-                    case 1:
-                        ll = mul_16(points_x[2] - points_x[1], where0) + points_x[1];
-                        syl = refrect.bottom;
-                        sxl = mul_16(refrect.right - refrect.left, where0) + refrect.left;
-                        break;
-                    case 2:
-                        ll = mul_16(points_x[0] - points_x[2], where0) + points_x[2];
-                        sxl = refrect.right;
-                        syl = mul_16(refrect.top - refrect.bottom, where0) + refrect.bottom;
-                        break;
-                }
-                switch (line_code1)
-                {
-                    case 0:
-                        rr = mul_16(points_x[1] - points_x[0], where1) + points_x[0];
-                        sxr = mul_16(refrect.left - refrect.right, where1) + refrect.right;
-                        syr = mul_16(refrect.bottom - refrect.top, where1) + refrect.top;
-                        break;
-                    case 1:
-                        rr = mul_16(points_x[2] - points_x[1], where1) + points_x[1];
-                        sxr = mul_16(refrect.right - refrect.left, where1) + refrect.left;
-                        syr = refrect.bottom;
-                        break;
-                    case 2:
-                        rr = mul_16(points_x[0] - points_x[2], where1) + points_x[2];
-                        sxr = refrect.right;
-                        syr = mul_16(refrect.top - refrect.bottom, where1) + refrect.bottom;
-                        break;
-                }
-            }
+        };
 
-            // l, r, sxs, sys, and len
-            tjs_int sxs, sys, len;
-            sxs = sxstep;
-            sys = systep;
-            if (ll > rr)
-            {
-                std::swap(ll, rr);
-                std::swap(sxl, sxr);
-                std::swap(syl, syr);
-            }
-
-            // round l and r to integer
-            tjs_int l, r;
-
-            // 0x8000000 were choosed to avoid special divition
-            // behavior around zero
-            l = ((tjs_uint32)(ll + 0x80000000ul - 1) / 65536) - (0x80000000ul / 65536) + 1;
-            sxl += mul_16(65535 - ((tjs_uint32)(ll + 0x80000000ul - 1) % 65536),
-                          sxs); // adjust source start point x
-            syl += mul_16(65535 - ((tjs_uint32)(ll + 0x80000000ul - 1) % 65536),
-                          sys); // adjust source start point y
-
-            r = ((tjs_uint32)(rr + 0x80000000ul - 1) / 65536) - (0x80000000ul / 65536) +
-                1; // note that at this point r is *NOT* inclusive
-
-            // - clip widh destrect.left and destrect.right
-            if (l < destrect.left)
-            {
-                tjs_int d = destrect.left - l;
-                sxl += d * sxs;
-                syl += d * sys;
-                l = destrect.left;
-            }
-            if (r > destrect.right)
-                r = destrect.right;
-
-            // - compute horizontal length
-            len = r - l;
-
-            // - transfer
-            if (len > 0)
-            {
-                // update updaterect
-                if (firstline)
-                {
-                    leftlimit = l;
-                    rightlimit = r;
-                    firstline = false;
-                    mostupper = mostbottom = y;
-                }
-                else
-                {
-                    if (l < leftlimit)
-                        leftlimit = l;
-                    if (r > rightlimit)
-                        rightlimit = r;
-                    mostbottom = y;
-                }
-
-                // transfer using each blend function
-                affineloop(TVP_DoBilinearAffineLoop_ARGS);
-            }
+        tjs_int rows = yend - ystart;
+        tjs_int taskNum = TVPGetThreadNum();
+        if (taskNum > rows)
+            taskNum = rows;
+        if (taskNum <= 1)
+        {
+            draw_rows(ystart, yend);
+        }
+        else
+        {
+            TVPExecThreadTask(taskNum,
+                              [&](int n)
+                              {
+                                  tjs_int begin = ystart + rows * n / taskNum;
+                                  tjs_int end = ystart + rows * (n + 1) / taskNum;
+                                  draw_rows(begin, end);
+                              });
         }
         return 0;
     }
