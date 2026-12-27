@@ -10,6 +10,7 @@
 #include "TVPStorage.h"
 #include "Platform.h"
 #include "platform/Dialog.h"
+#include "gl/SWBlendCommon.h"
 #include <cmath>
 #include <cstring>
 
@@ -2072,78 +2073,6 @@ static int stretchMode[4] = {
     2, // stCubic -> bicubic (approximated as bilinear)
 };
 
-extern "C"
-{
-    extern unsigned char TVPOpacityOnOpacityTable[256 * 256];
-    extern unsigned char TVPNegativeMulTable[256 * 256];
-}
-
-// Combined alpha-on-alpha blend table: low byte = opacity-on-opacity ratio,
-// high byte = negative-multiply result alpha. One 16-bit lookup replaces the
-// two byte table lookups of the generic tvpgl row kernels.
-static tjs_uint16 TVPSoftwareBlendTable[256 * 256];
-static bool TVPSoftwareBlendTableReady = false;
-
-static void TVPInitSoftwareBlendTable()
-{
-    for (int i = 0; i < 256 * 256; i++)
-        TVPSoftwareBlendTable[i] =
-            (tjs_uint16)(TVPOpacityOnOpacityTable[i] | (TVPNegativeMulTable[i] << 8));
-    TVPSoftwareBlendTableReady = true;
-}
-
-// Scalar 16.16 stretch kernel for alpha-on-alpha blending (bit-identical to
-// TVPStretchAlphaBlend_d_c, but with a single blend table lookup per pixel).
-static void TVPSoftwareStretchAlphaBlend_d(tjs_uint32* dest,
-                                           tjs_int len,
-                                           const tjs_uint32* src,
-                                           tjs_int srcstart,
-                                           tjs_int srcstep)
-{
-    for (tjs_int i = 0; i < len; i++)
-    {
-        tjs_uint32 s = src[srcstart >> 16];
-        srcstart += srcstep;
-        tjs_uint32 d = *dest;
-        tjs_uint32 v = TVPSoftwareBlendTable[((s >> 16) & 0xff00) + (d >> 24)];
-        tjs_uint32 sopa = v & 0xff;
-        tjs_uint32 d1 = d & 0xff00ff;
-        d1 = (d1 + (((s & 0xff00ff) - d1) * sopa >> 8)) & 0xff00ff;
-        tjs_uint32 dg = d & 0xff00;
-        tjs_uint32 sg = s & 0xff00;
-        *dest++ = d1 + ((dg + ((sg - dg) * sopa >> 8)) & 0xff00) +
-                  (((tjs_uint32)v << 16) & 0xff000000u);
-    }
-}
-
-// Scalar 16.16 affine (2D stepping) kernel for alpha-on-alpha blending.
-static void TVPSoftwareLinTransAlphaBlend_d(tjs_uint32* dest,
-                                            tjs_int len,
-                                            const tjs_uint32* src,
-                                            tjs_int sx,
-                                            tjs_int sy,
-                                            tjs_int stepx,
-                                            tjs_int stepy,
-                                            tjs_int srcpitch)
-{
-    for (tjs_int i = 0; i < len; i++)
-    {
-        tjs_uint32 s =
-            *((const tjs_uint32*)((const tjs_uint8*)src + (sy >> 16) * srcpitch) + (sx >> 16));
-        sx += stepx;
-        sy += stepy;
-        tjs_uint32 d = *dest;
-        tjs_uint32 v = TVPSoftwareBlendTable[((s >> 16) & 0xff00) + (d >> 24)];
-        tjs_uint32 sopa = v & 0xff;
-        tjs_uint32 d1 = d & 0xff00ff;
-        d1 = (d1 + (((s & 0xff00ff) - d1) * sopa >> 8)) & 0xff00ff;
-        tjs_uint32 dg = d & 0xff00;
-        tjs_uint32 sg = s & 0xff00;
-        *dest++ = d1 + ((dg + ((sg - dg) * sopa >> 8)) & 0xff00) +
-                  (((tjs_uint32)v << 16) & 0xff000000u);
-    }
-}
-
 static bool isDoubleEqual(double a, double b)
 {
     a -= b;
@@ -2694,8 +2623,7 @@ public:
 
     void BuildStretchMethodFactory()
     {
-        if (!TVPSoftwareBlendTableReady)
-            TVPInitSoftwareBlendTable();
+        tvpsw::EnsureBlendTable();
 
         _stretchMethodFactory[GetRenderMethod("Copy")] =
             [this](tTVPRenderMethod_Software* method) -> TAffuncFunc
@@ -2796,8 +2724,8 @@ public:
             {
                 return [](TVP_AFFINE_LOOP_PARAMS)
                 {
-                    TVPDoAffineLoop(tTVPStretchFunctionObject(TVPSoftwareStretchAlphaBlend_d),
-                                    tTVPAffineFunctionObject(TVPSoftwareLinTransAlphaBlend_d),
+                    TVPDoAffineLoop(tTVPStretchFunctionObject(tvpsw::StretchAlphaOnAlpha_d),
+                                    tTVPAffineFunctionObject(tvpsw::AffineAlphaOnAlpha_d),
                                     TVP_DoAffineLoop_ARGS);
                 };
             }

@@ -44,6 +44,10 @@ set(KRKRSDL_CORE_SRC
     ${KRKRSDL_CORE_PATH}/msg/TVPMsg.cpp
     ${KRKRSDL_CORE_PATH}/render/gl/blend_function.cpp
 	${KRKRSDL_CORE_PATH}/render/gl/tvpgl.cpp
+	${KRKRSDL_CORE_PATH}/render/gl/SWBlendCommon.cpp
+	${KRKRSDL_CORE_PATH}/render/gl/tvpgl_dispatch.cpp
+	${KRKRSDL_CORE_PATH}/render/gl/tvpgl_avx2.cpp
+	${KRKRSDL_CORE_PATH}/render/gl/tvpgl_neon.cpp
 	${KRKRSDL_CORE_PATH}/render/ComplexRect.cpp
     ${KRKRSDL_CORE_PATH}/render/DrawDevice.cpp
     ${KRKRSDL_CORE_PATH}/render/LayerBitmap.cpp

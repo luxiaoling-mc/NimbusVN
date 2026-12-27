@@ -16,6 +16,7 @@
 #include <cmath>
 #include "tjsTypes.h"
 #include "tvpgl.h"
+#include "tvpgl_simd.h"
 #include <cfloat>
 
 #define TVP_REVRGB(v) ((v & 0xFF00FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16))
@@ -14768,6 +14769,7 @@ extern "C"
         TVPConvert32BitTo24Bit = TVPConvert32BitTo24Bit_c;
         TVPCreateTable();
         TVPGL_C_Init();
+        TVPGL_ApplySimdDispatch();
     }
 
     /*export*/

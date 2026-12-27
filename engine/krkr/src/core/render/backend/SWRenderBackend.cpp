@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "PlatformView.h"
+#include "gl/SWBlendCommon.h"
 
 //---------------------------------------------------------------------------
 // 软件渲染后端（合并实现）
@@ -40,6 +41,12 @@ static constexpr auto NormalizedChannels = []() constexpr
     return values;
 }();
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TVP_FORCE_INLINE inline __attribute__((always_inline))
+#else
+#define TVP_FORCE_INLINE __forceinline
+#endif
+
 static inline uint8_t Clampf(float v)
 {
     if (v < 0)
@@ -50,10 +57,24 @@ static inline uint8_t Clampf(float v)
 }
 
 // Opacity is invalidated by writable locks and every render operation.
+// 4 个 32 位字一组检查 alpha 字节：全不透明时循环很短且可被编译器向量化，
+// 遇到透明像素（稀疏 alpha 纹理）时在首个含透明像素的组立即返回。
 static bool IsOpaqueBuffer(const std::vector<uint8_t>& pixels)
 {
-    for (size_t i = 3; i < pixels.size(); i += 4)
-        if (pixels[i] != 255)
+    const uint32_t* p = (const uint32_t*)pixels.data();
+    const size_t words = pixels.size() / 4;
+    size_t i = 0;
+    for (; i + 4 <= words; i += 4)
+    {
+        const uint32_t bad =
+            ((p[i] ^ 0xFF000000u) | (p[i + 1] ^ 0xFF000000u) | (p[i + 2] ^ 0xFF000000u) |
+             (p[i + 3] ^ 0xFF000000u)) &
+            0xFF000000u;
+        if (bad)
+            return false;
+    }
+    for (; i < words; i++)
+        if ((p[i] >> 24) != 0xFF)
             return false;
     return true;
 }
@@ -67,7 +88,7 @@ static bool IsIntegralVertex(float value)
     return value >= 0.0f && value <= 2048.0f && value == std::floor(value);
 }
 
-static void ClipIntegralEdge(
+static TVP_FORCE_INLINE void ClipIntegralEdge(
     int64_t slope, int64_t value, int origin, int64_t& first, int64_t& last)
 {
     if (slope > 0)
@@ -86,7 +107,7 @@ static void ClipIntegralEdge(
         first = last + 1;
 }
 
-static void ClipFloatEdge(
+static TVP_FORCE_INLINE void ClipFloatEdge(
     float slope, float value, int origin, int length, int64_t& first, int64_t& last)
 {
     if (slope == 0.0f || (slope > 0.0f && value >= 0.0f))
@@ -224,78 +245,512 @@ static ColorRGBA BlendPixels(
     return {Clampf(outR * 255), Clampf(outG * 255), Clampf(outB * 255), Clampf(outA * 255)};
 }
 
-//---------------------------------------------------------------------------
-// Layer 合成：软件 RenderManager（tvpgl.cpp bm* 方法）精确语义
-//---------------------------------------------------------------------------
-static inline uint8_t Sat8(int v)
+// 模板化版本：kMode（4 已归一到 1、20 已归一到 17）为编译期常量，switch 与
+// 早退条件随常量折叠消除；浮点运算顺序与原 BlendPixels 完全一致（逐位相同）。
+// 仅用于非普通 alpha 的 E-mote 混合模式（普通 alpha 走 BlendMode0Mid 特化）。
+template <int kMode>
+static TVP_FORCE_INLINE ColorRGBA BlendPixelsT(
+    ColorRGBA src, ColorRGBA dst, float opa, ColorRGBA uniformColor)
 {
-    return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v);
-}
+    static_assert(kMode == 1 || kMode == 3 || kMode == 17 || kMode == 21,
+                  "BlendPixelsT: normalized E-mote blend mode expected");
+    float sa = NormalizedChannels[src.a] * opa;
+    float da = NormalizedChannels[dst.a];
 
-// tvpgl 的 alpha 混合核心：dest = dest + (src - dest) * opa >> 8（opa 0..255）
-static inline int Lerp8(int dst, int src, int opa)
-{
-    return dst + ((src - dst) * opa >> 8);
-}
+    if (sa <= 0.001f)
+        return dst;
 
-// 单像素混合。字节序与后端缓冲一致：0=R, 1=G, 2=B, 3=A。
-// 公式与 tvpgl.cpp 的 _o 变体（RenderManager 实际使用的带 opacity 方法）一致。
-static uint32_t LayerBlendPixel(int method, uint32_t src, uint32_t dst, int opa8, uint32_t color)
-{
-    int sr = (int)(src & 0xFF), sg = (int)((src >> 8) & 0xFF), sb = (int)((src >> 16) & 0xFF),
-        sa = (int)((src >> 24) & 0xFF);
-    int dr = (int)(dst & 0xFF), dg = (int)((dst >> 8) & 0xFF), db = (int)((dst >> 16) & 0xFF),
-        da = (int)((dst >> 24) & 0xFF);
-
-    switch (method)
+    if constexpr (kMode == 21)
     {
-        case iTVPRenderBackend::BM_COPY:
-            return src;
-        case iTVPRenderBackend::BM_ALPHA:
+        src = uniformColor;
+        src.a = (uint8_t)(uniformColor.a * opa);
+        sa = NormalizedChannels[src.a];
+    }
+    float sr = NormalizedChannels[src.r], sg = NormalizedChannels[src.g],
+          sb = NormalizedChannels[src.b];
+    float dr = NormalizedChannels[dst.r], dg = NormalizedChannels[dst.g],
+          db = NormalizedChannels[dst.b];
+    float outR = 0, outG = 0, outB = 0, outA = 0;
+
+    if constexpr (kMode == 1)
+    {
+        outR = sr * dr + dr;
+        outG = sg * dg + dg;
+        outB = sb * db + db;
+        outA = da * 1.0f;
+    }
+    else if constexpr (kMode == 3)
+    {
+        outR = sr * sa + dr * (1 - sa);
+        outG = sg * sa + dg * (1 - sa);
+        outB = sb * sa + db * (1 - sa);
+        outA = std::max(sa, da);
+    }
+    else if constexpr (kMode == 17)
+    {
+        outR = std::min(1.0f, dr + sr * sa);
+        outG = std::min(1.0f, dg + sg * sa);
+        outB = std::min(1.0f, db + sb * sa);
+        outA = std::min(1.0f, da + sa);
+    }
+    else // kMode == 21（沿用原 default 分支公式）
+    {
+        outA = sa + da * (1.0f - sa);
+        if (outA > 0.001f)
         {
-            int sopa = (sa * opa8) >> 8;
-            return (uint32_t)Lerp8(dr, sr, sopa) | (uint32_t)Lerp8(dg, sg, sopa) << 8 |
-                   (uint32_t)Lerp8(db, sb, sopa) << 16 | (uint32_t)Lerp8(da, sa, sopa) << 24;
+            outR = sr * sa + dr * da * (1.0f - sa);
+            outG = sg * sa + dg * da * (1.0f - sa);
+            outB = sb * sa + db * da * (1.0f - sa);
+            if (outA != 1.0f)
+            {
+                outR /= outA;
+                outG /= outA;
+                outB /= outA;
+            }
         }
-        case iTVPRenderBackend::BM_CONSTALPHA:
-            return (uint32_t)Lerp8(dr, sr, opa8) | (uint32_t)Lerp8(dg, sg, opa8) << 8 |
-                   (uint32_t)Lerp8(db, sb, opa8) << 16 | (uint32_t)Lerp8(da, sa, opa8) << 24;
-        case iTVPRenderBackend::BM_ADD_RM:
+        else
         {
-            // 软件 AddBlend_o：仅 RGB 按 opa8 缩放后饱和加，alpha 不变
-            int s_r = (sr * opa8) >> 8, s_g = (sg * opa8) >> 8, s_b = (sb * opa8) >> 8;
-            return (uint32_t)Sat8(dr + s_r) | (uint32_t)Sat8(dg + s_g) << 8 |
-                   (uint32_t)Sat8(db + s_b) << 16 | (uint32_t)da << 24;
+            outR = sr;
+            outG = sg;
+            outB = sb;
         }
-        case iTVPRenderBackend::BM_SUB:
+        outA = sa + da;
+    }
+
+    return {Clampf(outR * 255), Clampf(outG * 255), Clampf(outB * 255), Clampf(outA * 255)};
+}
+
+// DrawMesh 单次调用的共享状态；混合模式/透明度/蒙版/染色在 DrawMeshCore 中模板化。
+struct EmoteMeshState
+{
+    uint32_t* dst = nullptr;
+    const uint32_t* maskBase = nullptr;
+    const ColorRGBA* texData = nullptr;
+    int texW = 0, texH = 0, texW_1 = 0, texH_1 = 0;
+    int width = 0, height = 0;
+    bool hasStencil = false;
+    bool sourceOpaque = false;
+    bool textureIsSameTarget = false;
+    bool modulated = false;
+    float opacity = 1.0f;
+    ColorRGBA uniformColor{0, 0, 0, 0};
+    int blendMode = 0;
+    const uint8_t* modLut = nullptr;
+    std::vector<int>* sampleColumns = nullptr;
+    const float* saLut = nullptr; // mode 0: saLut[a] = Norm[a] * opacity
+    int saLo = -1;                // 最大的 a 使 saLut[a] <= 0.001f（-1 表示无）
+    int saHi = 256;               // 最小的 a 使 saLut[a] >= 0.999f（256 表示无）
+};
+
+// mode 0（普通 alpha）在 0.001f < sa < 0.999f 区间内的像素混合。
+static TVP_FORCE_INLINE ColorRGBA BlendMode0Mid(ColorRGBA src, ColorRGBA dst, float sa)
+{
+    const float sr = NormalizedChannels[src.r], sg = NormalizedChannels[src.g],
+                sb = NormalizedChannels[src.b];
+    const float dr = NormalizedChannels[dst.r], dg = NormalizedChannels[dst.g],
+                db = NormalizedChannels[dst.b];
+    if (dst.a == 255)
+    {
+        // da == 1.0f：中间量 outA = sa + (1.0f - sa) 精确为 1.0f，不做除法；
+        // 终值 outA = sa + 1.0f 落在 (1, 2) 内，Clampf((sa + 1.0f) * 255) 恒为 255。
+        // outR/G/B 是两个 ≤ 对应权重项的非负数之和，必在 [0, 1] 内，
+        // 因此 outX * 255 必在 [0, 255]，直接截断等价于 Clampf（省掉分支）。
+        const float inv = 1.0f - sa;
+        const float outR = sr * sa + dr * inv;
+        const float outG = sg * sa + dg * inv;
+        const float outB = sb * sa + db * inv;
+        return {(uint8_t)(outR * 255), (uint8_t)(outG * 255), (uint8_t)(outB * 255), 255};
+    }
+    const float da = NormalizedChannels[dst.a];
+    float outR, outG, outB, outA;
+    outA = sa + da * (1.0f - sa);
+    if (outA > 0.001f)
+    {
+        outR = sr * sa + dr * da * (1.0f - sa);
+        outG = sg * sa + dg * da * (1.0f - sa);
+        outB = sb * sa + db * da * (1.0f - sa);
+        if (outA != 1.0f)
         {
-            // 软件 SubBlend_o：s.RGB = 255-(255-src.RGB)*opa8>>8，s.A = src.A（不缩放）
-            int s_r = 255 - ((255 - sr) * opa8 >> 8), s_g = 255 - ((255 - sg) * opa8 >> 8),
-                s_b = 255 - ((255 - sb) * opa8 >> 8);
-            return (uint32_t)Sat8(dr - s_r) | (uint32_t)Sat8(dg - s_g) << 8 |
-                   (uint32_t)Sat8(db - s_b) << 16 | (uint32_t)Sat8(da - sa) << 24;
+            outR /= outA;
+            outG /= outA;
+            outB /= outA;
         }
-        case iTVPRenderBackend::BM_MUL_RM:
-        case iTVPRenderBackend::BM_MUL_HDA:
+    }
+    else
+    {
+        outR = sr;
+        outG = sg;
+        outB = sb;
+    }
+    outA = sa + da;
+    return {Clampf(outR * 255), Clampf(outG * 255), Clampf(outB * 255), Clampf(outA * 255)};
+}
+
+static TVP_FORCE_INLINE void EmitMode0Pixel(
+    ColorRGBA* row, int px, ColorRGBA s, const float* saLut, int saLo, int saHi)
+{
+    const int a = (int)s.a;
+    if (a <= saLo)
+        return;
+    if (a >= saHi)
+    {
+        row[px] = s;
+        return;
+    }
+    row[px] = BlendMode0Mid(s, row[px], saLut[a]);
+}
+
+template <int kMode>
+static TVP_FORCE_INLINE ColorRGBA BlendMeshPixel(
+    ColorRGBA src, ColorRGBA dst, float opacity, ColorRGBA uniformColor, int blendMode)
+{
+    if constexpr (kMode >= 0)
+        return BlendPixelsT<kMode>(src, dst, opacity, uniformColor);
+    else
+        return BlendPixels(src, dst, blendMode, opacity, uniformColor);
+}
+
+// 可分离（轴对齐）映射：列采样索引已预计算，只做取色 + 混合。
+template <int kMode, bool kStencil, bool kModulated>
+static inline void BlendSpanSeparable(const EmoteMeshState& st, ColorRGBA* row,
+                                      const uint32_t* maskRow, const ColorRGBA* srcRow,
+                                      const int* cols, int colBase, int first, int last)
+{
+    const uint8_t* const modLut = st.modLut;
+    const float opacity = st.opacity;
+    const ColorRGBA uniformColor = st.uniformColor;
+    const int blendMode = st.blendMode;
+    if constexpr (kMode == 0)
+    {
+        const float* const saLut = st.saLut;
+        const int saLo = st.saLo, saHi = st.saHi;
+        if constexpr (!kStencil && !kModulated)
         {
-            int s_r = 255 - ((255 - sr) * opa8 >> 8), s_g = 255 - ((255 - sg) * opa8 >> 8),
-                s_b = 255 - ((255 - sb) * opa8 >> 8);
-            uint32_t rgb = (uint32_t)((dr * s_r) >> 8) | (uint32_t)((dg * s_g) >> 8) << 8 |
-                           (uint32_t)((db * s_b) >> 8) << 16;
-            if (method == iTVPRenderBackend::BM_MUL_HDA)
-                return rgb | (uint32_t)da << 24; // MulBlend_HDA：alpha 保留
-            return rgb;                          // MulBlend：alpha 清 0
+            for (int px = first; px <= last; ++px)
+            {
+                const ColorRGBA s = srcRow[cols[px - colBase]];
+                EmitMode0Pixel(row, px, s, saLut, saLo, saHi);
+            }
+            return;
         }
-        case iTVPRenderBackend::BM_FILL:
-            return color;
-        case iTVPRenderBackend::BM_COPYCOLOR:
-            return (dst & 0xff000000) | (src & 0x00ffffff); // CopyColor：RGB 复制，alpha 保留
-        case iTVPRenderBackend::BM_COPYOPAQUE:
-            return src | 0xff000000; // CopyOpaqueImage：RGB 复制，alpha 置 255
-        case iTVPRenderBackend::BM_COPYMASK:
-            return (dst & 0x00ffffff) | (src & 0xff000000); // CopyMask：alpha 复制
-        default:
-            return src;
+        for (int px = first; px <= last; ++px)
+        {
+            if constexpr (kStencil)
+            {
+                if (((maskRow[px] >> 24) & 0xFF) < 128)
+                    continue;
+            }
+            ColorRGBA s = srcRow[cols[px - colBase]];
+            if constexpr (kModulated)
+            {
+                s.r = modLut[0 * 256 + s.r];
+                s.g = modLut[1 * 256 + s.g];
+                s.b = modLut[2 * 256 + s.b];
+                s.a = modLut[3 * 256 + s.a];
+            }
+            EmitMode0Pixel(row, px, s, saLut, saLo, saHi);
+        }
+        return;
+    }
+    else
+    {
+        for (int px = first; px <= last; ++px)
+        {
+            if constexpr (kStencil)
+            {
+                if (((maskRow[px] >> 24) & 0xFF) < 128)
+                    continue;
+            }
+            ColorRGBA s = srcRow[cols[px - colBase]];
+            if constexpr (kModulated)
+            {
+                s.r = modLut[0 * 256 + s.r];
+                s.g = modLut[1 * 256 + s.g];
+                s.b = modLut[2 * 256 + s.b];
+                s.a = modLut[3 * 256 + s.a];
+            }
+            if (s.a != 0)
+                row[px] = BlendMeshPixel<kMode>(s, row[px], opacity, uniformColor, blendMode);
+        }
+    }
+}
+
+// 非可分离（旋转/错切/变形网格）映射：保留原始逐像素浮点步进顺序（不改成定点
+// 累加，避免采样点偏移），模板只消除逐像素的模式/蒙版/染色分支。
+// 状态字段先拷入局部变量：EmoteMeshState 内含 ColorRGBA 成员，直接经引用访问
+// 会让编译器认为 ColorRGBA* 写可能改写状态，从而每像素重复加载。
+template <int kMode, bool kStencil, bool kModulated>
+static inline void BlendSpanAffine(const EmoteMeshState& st, ColorRGBA* row,
+                                   const uint32_t* maskRow, int minX, int first, int last,
+                                   float tu_row, float tv_row, float du_dx, float dv_dx)
+{
+    if (first > last)
+        return;
+    const int texW = st.texW;
+    const int texW_1 = st.texW_1, texH_1 = st.texH_1;
+    const float tw1f = (float)texW_1, th1f = (float)texH_1;
+    const ColorRGBA* const texData = st.texData;
+    const uint8_t* const modLut = st.modLut;
+    const float opacity = st.opacity;
+    const ColorRGBA uniformColor = st.uniformColor;
+    const int blendMode = st.blendMode;
+    const float* const saLut = st.saLut;
+    const int saLo = st.saLo, saHi = st.saHi;
+
+    if constexpr (!kStencil && !kModulated && kMode == 0)
+    {
+        for (int px = minX; px < first; ++px)
+        {
+            tu_row += du_dx;
+            tv_row += dv_dx;
+        }
+        for (int px = first; px <= last; ++px)
+        {
+            const int tx = std::max(0, std::min(texW_1, (int)(tu_row * tw1f + 0.5f)));
+            const int ty = std::max(0, std::min(texH_1, (int)(tv_row * th1f + 0.5f)));
+            tu_row += du_dx;
+            tv_row += dv_dx;
+            const ColorRGBA s = texData[(size_t)ty * texW + tx];
+            EmitMode0Pixel(row, px, s, saLut, saLo, saHi);
+        }
+        return;
+    }
+    for (int px = minX; px < first; ++px)
+    {
+        tu_row += du_dx;
+        tv_row += dv_dx;
+    }
+    for (int px = first; px <= last; ++px)
+    {
+        bool inMask = true;
+        if constexpr (kStencil)
+            inMask = ((maskRow[px] >> 24) & 0xFF) >= 128;
+        if (inMask)
+        {
+            const int tx = std::max(0, std::min(texW_1, (int)(tu_row * tw1f + 0.5f)));
+            const int ty = std::max(0, std::min(texH_1, (int)(tv_row * th1f + 0.5f)));
+            ColorRGBA s = texData[(size_t)ty * texW + tx];
+            if constexpr (kModulated)
+            {
+                s.r = modLut[0 * 256 + s.r];
+                s.g = modLut[1 * 256 + s.g];
+                s.b = modLut[2 * 256 + s.b];
+                s.a = modLut[3 * 256 + s.a];
+            }
+            if constexpr (kMode == 0)
+                EmitMode0Pixel(row, px, s, saLut, saLo, saHi);
+            else if (s.a != 0)
+                row[px] = BlendMeshPixel<kMode>(s, row[px], opacity, uniformColor, blendMode);
+        }
+        tu_row += du_dx;
+        tv_row += dv_dx;
+    }
+}
+
+// copySpan 的源与目标必为不同缓冲（copySpan 已排除 render target 自采样），
+// 用 restrict 让编译器能展开/重排逐像素 gather。
+static TVP_FORCE_INLINE void CopyGatherRow(ColorRGBA* __restrict row,
+                                           const ColorRGBA* __restrict srcRow,
+                                           const int* __restrict cols, int colBase, int first,
+                                           int last)
+{
+    for (int px = first; px <= last; ++px)
+        row[px] = srcRow[cols[px - colBase]];
+}
+
+template <int kMode>
+static void DrawMeshCore(EmoteMeshState& st,
+                         const float* vertices,
+                         int vertexCount,
+                         const uint16_t* indices,
+                         int indexCount)
+{
+    uint32_t* dst = st.dst;
+    const uint32_t* maskRowBase = st.maskBase;
+    const ColorRGBA* texData = st.texData;
+    const int texW = st.texW;
+    const int texW_1 = st.texW_1, texH_1 = st.texH_1;
+    const int width = st.width;
+    const int height = st.height;
+    const bool sourceOpaque = st.sourceOpaque;
+    const bool hasStencil = st.hasStencil;
+    const bool modulated = st.modulated;
+    const int blendMode = st.blendMode;
+    const float opacity = st.opacity;
+    std::vector<int>& sampleColumns = *st.sampleColumns;
+
+    for (int idx = 0; idx + 2 < indexCount; idx += 3)
+    {
+        uint16_t i0 = indices[idx];
+        uint16_t i1 = indices[idx + 1];
+        uint16_t i2 = indices[idx + 2];
+        if (i0 >= (uint16_t)vertexCount || i1 >= (uint16_t)vertexCount ||
+            i2 >= (uint16_t)vertexCount)
+            continue;
+        const float* v0 = vertices + (size_t)i0 * 4;
+        const float* v1 = vertices + (size_t)i1 * 4;
+        const float* v2 = vertices + (size_t)i2 * 4;
+        float x0 = (v0[0] + 1.0f) * 0.5f * width;
+        float y0 = (v0[1] + 1.0f) * 0.5f * height;
+        float x1 = (v1[0] + 1.0f) * 0.5f * width;
+        float y1 = (v1[1] + 1.0f) * 0.5f * height;
+        float x2 = (v2[0] + 1.0f) * 0.5f * width;
+        float y2 = (v2[1] + 1.0f) * 0.5f * height;
+
+        int minX = (int)std::max(0.0f, std::min(x0, std::min(x1, x2)));
+        int maxX = (int)std::min((float)width - 1, std::max(x0, std::max(x1, x2)));
+        int minY = (int)std::max(0.0f, std::min(y0, std::min(y1, y2)));
+        int maxY = (int)std::min((float)height - 1, std::max(y0, std::max(y1, y2)));
+        if (minX > maxX || minY > maxY)
+            continue;
+
+        // Edge function: f_ij(x,y) = a*x + b*y + c
+        float a01 = y0 - y1, b01 = x1 - x0, c01 = x0 * y1 - x1 * y0;
+        float a12 = y1 - y2, b12 = x2 - x1, c12 = x1 * y2 - x2 * y1;
+        float a20 = y2 - y0, b20 = x0 - x2, c20 = x2 * y0 - x0 * y2;
+
+        float area = a12 * x0 + b12 * y0 + c12; // = 2*有符号面积
+        if (std::abs(area) < 1e-6f)
+            continue;
+        float invArea = 1.0f / area;
+        bool ccw = area > 0;
+
+        // 仿射纹理步进参数
+        float A_u = v0[2] * a12 + v1[2] * a20 + v2[2] * a01;
+        float B_u = v0[2] * b12 + v1[2] * b20 + v2[2] * b01;
+        float A_v = v0[3] * a12 + v1[3] * a20 + v2[3] * a01;
+        float B_v = v0[3] * b12 + v1[3] * b20 + v2[3] * b01;
+
+        float tu0 = (A_u * minX + B_u * minY + (v0[2] * c12 + v1[2] * c20 + v2[2] * c01)) * invArea;
+        float tv0 = (A_v * minX + B_v * minY + (v0[3] * c12 + v1[3] * c20 + v2[3] * c01)) * invArea;
+        float du_dx = A_u * invArea, dv_dx = A_v * invArea;
+        float du_dy = B_u * invArea, dv_dy = B_v * invArea;
+
+        float f01 = a01 * minX + b01 * minY + c01;
+        float f12 = a12 * minX + b12 * minY + c12;
+        float f20 = a20 * minX + b20 * minY + c20;
+        float df01_dy = b01, df12_dy = b12, df20_dy = b20;
+
+        const bool integralEdges = IsIntegralVertex(x0) && IsIntegralVertex(y0) &&
+                                   IsIntegralVertex(x1) && IsIntegralVertex(y1) &&
+                                   IsIntegralVertex(x2) && IsIntegralVertex(y2);
+        const bool separable = du_dy == 0.0f && dv_dx == 0.0f;
+        struct CopyRun
+        {
+            int first, end, source;
+        };
+        CopyRun copyRuns[33];
+        int copyRunCount = 0;
+        const bool copySpan = separable && sourceOpaque && !hasStencil && !modulated &&
+                              opacity == 1.0f && blendMode != 1 && blendMode != 3 &&
+                              blendMode != 4 && blendMode != 6 && blendMode != 17 &&
+                              blendMode != 20 && blendMode != 21 && !st.textureIsSameTarget;
+        if (separable)
+        {
+            sampleColumns.resize(maxX - minX + 1);
+            float tu = tu0;
+            for (int px = minX; px <= maxX; ++px, tu += du_dx)
+                sampleColumns[px - minX] =
+                    std::max(0, std::min(texW_1, (int)(tu * texW_1 + 0.5f)));
+            if (copySpan)
+                for (int first = minX; first <= maxX;)
+                {
+                    int end = first + 1;
+                    while (end <= maxX &&
+                           sampleColumns[end - minX] == sampleColumns[end - minX - 1] + 1)
+                        ++end;
+                    copyRuns[copyRunCount++] = {first, end, sampleColumns[first - minX]};
+                    if (copyRunCount > 32)
+                        break;
+                    first = end;
+                }
+        }
+
+        const int* cols = sampleColumns.data();
+        for (int py = minY; py <= maxY; ++py)
+        {
+            int64_t first = minX, last = maxX;
+            const int sign = ccw ? 1 : -1;
+            if (integralEdges)
+            {
+                ClipIntegralEdge((int64_t)a01 * sign, (int64_t)f01 * sign, minX, first, last);
+                ClipIntegralEdge((int64_t)a12 * sign, (int64_t)f12 * sign, minX, first, last);
+                ClipIntegralEdge((int64_t)a20 * sign, (int64_t)f20 * sign, minX, first, last);
+            }
+            else
+            {
+                const int length = maxX - minX + 1;
+                ClipFloatEdge(a01 * sign, f01 * sign, minX, length, first, last);
+                ClipFloatEdge(a12 * sign, f12 * sign, minX, length, first, last);
+                ClipFloatEdge(a20 * sign, f20 * sign, minX, length, first, last);
+            }
+            ColorRGBA* row = (ColorRGBA*)(dst + (size_t)py * width);
+            const uint32_t* maskRow = maskRowBase ? maskRowBase + (size_t)py * width : nullptr;
+            const int rowY = std::max(0, std::min(texH_1, (int)(tv0 * texH_1 + 0.5f)));
+            if (copySpan)
+            {
+                const ColorRGBA* sourceRow = texData + (size_t)rowY * texW;
+                // Decimated/reversed mappings may contain many one-pixel runs.
+                // Gather those directly instead of issuing tiny memcpy calls.
+                if (copyRunCount > 32)
+                {
+                    CopyGatherRow(row, sourceRow, sampleColumns.data(), minX, (int)first,
+                                  (int)last);
+                }
+                else
+                    for (int r = 0; r < copyRunCount; ++r)
+                    {
+                        const CopyRun& run = copyRuns[r];
+                        const int64_t begin = std::max(first, (int64_t)run.first);
+                        const int64_t end = std::min(last + 1, (int64_t)run.end);
+                        if (begin < end)
+                            std::memcpy(row + begin, sourceRow + run.source + begin - run.first,
+                                        (size_t)(end - begin) * sizeof(ColorRGBA));
+                    }
+            }
+            else if (separable)
+            {
+                const ColorRGBA* sourceRow = texData + (size_t)rowY * texW;
+                if (hasStencil)
+                {
+                    if (modulated)
+                        BlendSpanSeparable<kMode, true, true>(
+                            st, row, maskRow, sourceRow, cols, minX, (int)first, (int)last);
+                    else
+                        BlendSpanSeparable<kMode, true, false>(
+                            st, row, maskRow, sourceRow, cols, minX, (int)first, (int)last);
+                }
+                else if (modulated)
+                    BlendSpanSeparable<kMode, false, true>(
+                        st, row, maskRow, sourceRow, cols, minX, (int)first, (int)last);
+                else
+                    BlendSpanSeparable<kMode, false, false>(
+                        st, row, maskRow, sourceRow, cols, minX, (int)first, (int)last);
+            }
+            else
+            {
+                if (hasStencil)
+                {
+                    if (modulated)
+                        BlendSpanAffine<kMode, true, true>(
+                            st, row, maskRow, minX, (int)first, (int)last, tu0, tv0, du_dx, dv_dx);
+                    else
+                        BlendSpanAffine<kMode, true, false>(
+                            st, row, maskRow, minX, (int)first, (int)last, tu0, tv0, du_dx, dv_dx);
+                }
+                else if (modulated)
+                    BlendSpanAffine<kMode, false, true>(
+                        st, row, maskRow, minX, (int)first, (int)last, tu0, tv0, du_dx, dv_dx);
+                else
+                    BlendSpanAffine<kMode, false, false>(
+                        st, row, maskRow, minX, (int)first, (int)last, tu0, tv0, du_dx, dv_dx);
+            }
+            f01 += df01_dy;
+            f12 += df12_dy;
+            f20 += df20_dy;
+            tu0 += du_dy;
+            tv0 += dv_dy;
+        }
     }
 }
 } // namespace
@@ -545,10 +1000,17 @@ void SWRenderBackend::UpdateTargetTexture(void* handle,
     Target* target = FindTarget(handle);
     if (!target || !pixels)
         return;
-    for (int y = 0; y < height; y++)
+    if (width == target->width && height == target->height && pitch == width * 4)
     {
-        std::memcpy(target->pixels.data() + (size_t)y * target->width * 4,
-                    pixels + (size_t)y * pitch, (size_t)width * 4);
+        std::memcpy(target->pixels.data(), pixels, (size_t)width * height * 4);
+    }
+    else
+    {
+        for (int y = 0; y < height; y++)
+        {
+            std::memcpy(target->pixels.data() + (size_t)y * target->width * 4,
+                        pixels + (size_t)y * pitch, (size_t)width * 4);
+        }
     }
     target->opaque = IsOpaqueBuffer(target->pixels);
 }
@@ -573,11 +1035,18 @@ void SWRenderBackend::UpdateTexture(void* handle, const uint8_t* pixels, int wid
     Texture* texture = FindTexture(handle);
     if (!texture || !pixels)
         return;
-    // 按行拷贝（源 pitch 可能含对齐填充）
-    for (int y = 0; y < height; y++)
+    // 按行拷贝（源 pitch 可能含对齐填充）；整幅且紧密排列时一次 memcpy
+    if (width == texture->width && height == texture->height && pitch == width * 4)
     {
-        std::memcpy(texture->pixels.data() + (size_t)y * texture->width * 4,
-                    pixels + (size_t)y * pitch, (size_t)width * 4);
+        std::memcpy(texture->pixels.data(), pixels, (size_t)width * height * 4);
+    }
+    else
+    {
+        for (int y = 0; y < height; y++)
+        {
+            std::memcpy(texture->pixels.data() + (size_t)y * texture->width * 4,
+                        pixels + (size_t)y * pitch, (size_t)width * 4);
+        }
     }
     texture->opaque = IsOpaqueBuffer(texture->pixels);
 }
@@ -671,195 +1140,87 @@ void SWRenderBackend::DrawMesh(const float* vertices,
         return;
     const bool sourceOpaque = texture ? texture->opaque : targetAsTexture->opaque;
     currentTarget_->opaque = false;
-    const bool hasStencil = (maskRowBase != nullptr);
-    const int pitch = width;
+    // BlendPixels 先算 sa = Norm[src.a] * opa：opa <= 0.001 时所有像素都有
+    // sa <= 0.001，直接返回原 dest，绘制没有任何可见效果。
+    if (opacity <= 0.001f)
+        return;
 
-    ColorRGBA uniformColor = {(uint8_t)(uniformColor_[0] * 255), (uint8_t)(uniformColor_[1] * 255),
-                              (uint8_t)(uniformColor_[2] * 255), (uint8_t)(uniformColor_[3] * 255)};
+    const ColorRGBA uniformColor = {(uint8_t)(uniformColor_[0] * 255),
+                                    (uint8_t)(uniformColor_[1] * 255),
+                                    (uint8_t)(uniformColor_[2] * 255),
+                                    (uint8_t)(uniformColor_[3] * 255)};
     const float whiteModulation[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     const float* modulation = colorModulation ? colorModulation : whiteModulation;
     const bool modulated = modulation[0] != 1.0f || modulation[1] != 1.0f ||
                            modulation[2] != 1.0f || modulation[3] != 1.0f;
-    const int blendMode = blendMode_;
-
-    for (int idx = 0; idx + 2 < indexCount; idx += 3)
+    uint8_t modLut[4 * 256];
+    if (modulated)
     {
-        uint16_t i0 = indices[idx];
-        uint16_t i1 = indices[idx + 1];
-        uint16_t i2 = indices[idx + 2];
-        if (i0 >= (uint16_t)vertexCount || i1 >= (uint16_t)vertexCount ||
-            i2 >= (uint16_t)vertexCount)
-            continue;
-        const float* v0 = vertices + (size_t)i0 * 4;
-        const float* v1 = vertices + (size_t)i1 * 4;
-        const float* v2 = vertices + (size_t)i2 * 4;
-        float x0 = (v0[0] + 1.0f) * 0.5f * width;
-        float y0 = (v0[1] + 1.0f) * 0.5f * height;
-        float x1 = (v1[0] + 1.0f) * 0.5f * width;
-        float y1 = (v1[1] + 1.0f) * 0.5f * height;
-        float x2 = (v2[0] + 1.0f) * 0.5f * width;
-        float y2 = (v2[1] + 1.0f) * 0.5f * height;
+        for (int c = 0; c < 4; ++c)
+            for (int v = 0; v < 256; ++v)
+                modLut[c * 256 + v] =
+                    (uint8_t)std::min(255.0f, (float)v * modulation[c] + 0.5f);
+    }
 
-        int minX = (int)std::max(0.0f, std::min(x0, std::min(x1, x2)));
-        int maxX = (int)std::min((float)width - 1, std::max(x0, std::max(x1, x2)));
-        int minY = (int)std::max(0.0f, std::min(y0, std::min(y1, y2)));
-        int maxY = (int)std::min((float)height - 1, std::max(y0, std::max(y1, y2)));
-        if (minX > maxX || minY > maxY)
-            continue;
-
-        // Edge function: f_ij(x,y) = a*x + b*y + c
-        float a01 = y0 - y1, b01 = x1 - x0, c01 = x0 * y1 - x1 * y0;
-        float a12 = y1 - y2, b12 = x2 - x1, c12 = x1 * y2 - x2 * y1;
-        float a20 = y2 - y0, b20 = x0 - x2, c20 = x2 * y0 - x0 * y2;
-
-        float area = a12 * x0 + b12 * y0 + c12; // = 2*有符号面积
-        if (std::abs(area) < 1e-6f)
-            continue;
-        float invArea = 1.0f / area;
-        bool ccw = area > 0;
-
-        // 仿射纹理步进参数
-        float A_u = v0[2] * a12 + v1[2] * a20 + v2[2] * a01;
-        float B_u = v0[2] * b12 + v1[2] * b20 + v2[2] * b01;
-        float A_v = v0[3] * a12 + v1[3] * a20 + v2[3] * a01;
-        float B_v = v0[3] * b12 + v1[3] * b20 + v2[3] * b01;
-
-        float tu0 = (A_u * minX + B_u * minY + (v0[2] * c12 + v1[2] * c20 + v2[2] * c01)) * invArea;
-        float tv0 = (A_v * minX + B_v * minY + (v0[3] * c12 + v1[3] * c20 + v2[3] * c01)) * invArea;
-        float du_dx = A_u * invArea, dv_dx = A_v * invArea;
-        float du_dy = B_u * invArea, dv_dy = B_v * invArea;
-
-        float f01 = a01 * minX + b01 * minY + c01;
-        float f12 = a12 * minX + b12 * minY + c12;
-        float f20 = a20 * minX + b20 * minY + c20;
-        float df01_dy = b01, df12_dy = b12, df20_dy = b20;
-
-        const int texW_1 = texW - 1, texH_1 = texH - 1;
-        const bool integralEdges = IsIntegralVertex(x0) && IsIntegralVertex(y0) &&
-                                   IsIntegralVertex(x1) && IsIntegralVertex(y1) &&
-                                   IsIntegralVertex(x2) && IsIntegralVertex(y2);
-        const bool separable = du_dy == 0.0f && dv_dx == 0.0f;
-        struct CopyRun
+    EmoteMeshState st;
+    st.dst = dst;
+    st.maskBase = maskRowBase;
+    st.texData = texData;
+    st.texW = texW;
+    st.texH = texH;
+    st.texW_1 = texW - 1;
+    st.texH_1 = texH - 1;
+    st.width = width;
+    st.height = height;
+    st.hasStencil = maskRowBase != nullptr;
+    st.sourceOpaque = sourceOpaque;
+    st.textureIsSameTarget = (targetAsTexture != nullptr && targetAsTexture == currentTarget_);
+    st.modulated = modulated;
+    st.opacity = opacity;
+    st.uniformColor = uniformColor;
+    st.blendMode = blendMode_;
+    st.modLut = modulated ? modLut : nullptr;
+    st.sampleColumns = &sampleColumns_;
+    float saLutBuf[256];
+    if (blendMode_ == 0)
+    {
+        int saLo = -1, saHi = 256;
+        for (int a = 0; a < 256; ++a)
         {
-            int first, end, source;
-        };
-        std::vector<CopyRun> copyRuns;
-        const bool copySpan = separable && sourceOpaque && !hasStencil && !modulated &&
-                              opacity == 1.0f && blendMode != 1 && blendMode != 3 &&
-                              blendMode != 4 && blendMode != 6 && blendMode != 17 &&
-                              blendMode != 20 && blendMode != 21 &&
-                              targetAsTexture != currentTarget_;
-        if (separable)
-        {
-            sampleColumns_.resize(maxX - minX + 1);
-            float tu = tu0;
-            for (int px = minX; px <= maxX; ++px, tu += du_dx)
-                sampleColumns_[px - minX] =
-                    std::max(0, std::min(texW_1, (int)(tu * texW_1 + 0.5f)));
-            if (copySpan)
-                for (int first = minX; first <= maxX;)
-                {
-                    int end = first + 1;
-                    while (end <= maxX &&
-                           sampleColumns_[end - minX] == sampleColumns_[end - minX - 1] + 1)
-                        ++end;
-                    copyRuns.push_back({first, end, sampleColumns_[first - minX]});
-                    if (copyRuns.size() > 32)
-                        break;
-                    first = end;
-                }
+            const float sa = NormalizedChannels[a] * opacity;
+            saLutBuf[a] = sa;
+            if (sa <= 0.001f)
+                saLo = a;
+            if (saHi == 256 && sa >= 0.999f)
+                saHi = a;
         }
+        st.saLut = saLutBuf;
+        st.saLo = saLo;
+        st.saHi = saHi;
+    }
 
-        for (int py = minY; py <= maxY; ++py)
-        {
-            int64_t first = minX, last = maxX;
-            const int sign = ccw ? 1 : -1;
-            if (integralEdges)
-            {
-                ClipIntegralEdge((int64_t)a01 * sign, (int64_t)f01 * sign, minX, first, last);
-                ClipIntegralEdge((int64_t)a12 * sign, (int64_t)f12 * sign, minX, first, last);
-                ClipIntegralEdge((int64_t)a20 * sign, (int64_t)f20 * sign, minX, first, last);
-            }
-            else
-            {
-                const int length = maxX - minX + 1;
-                ClipFloatEdge(a01 * sign, f01 * sign, minX, length, first, last);
-                ClipFloatEdge(a12 * sign, f12 * sign, minX, length, first, last);
-                ClipFloatEdge(a20 * sign, f20 * sign, minX, length, first, last);
-            }
-            ColorRGBA* row = (ColorRGBA*)(dst + (size_t)py * pitch);
-            const uint32_t* maskRow = maskRowBase ? maskRowBase + (size_t)py * width : nullptr;
-            const int rowY = std::max(0, std::min(texH_1, (int)(tv0 * texH_1 + 0.5f)));
-            if (copySpan)
-            {
-                const ColorRGBA* sourceRow = texData + (size_t)rowY * texW;
-                // Decimated/reversed mappings may contain many one-pixel runs.
-                // Gather those directly instead of issuing tiny memcpy calls.
-                if (copyRuns.size() > 32)
-                {
-                    for (int64_t px = first; px <= last; ++px)
-                        row[px] = sourceRow[sampleColumns_[px - minX]];
-                }
-                else
-                    for (const auto& run : copyRuns)
-                    {
-                        const int64_t begin = std::max(first, (int64_t)run.first);
-                        const int64_t end = std::min(last + 1, (int64_t)run.end);
-                        if (begin < end)
-                            std::memcpy(row + begin, sourceRow + run.source + begin - run.first,
-                                        (size_t)(end - begin) * sizeof(ColorRGBA));
-                    }
-            }
-            else
-            {
-                float tu_row = tu0, tv_row = tv0;
-                // Preserve repeated-addition rounding when entering a clipped span.
-                if (!separable && first <= last)
-                    for (int px = minX; px < first; ++px)
-                    {
-                        tu_row += du_dx;
-                        tv_row += dv_dx;
-                    }
-                for (int64_t px = first; px <= last; ++px)
-                {
-                    if (!hasStencil || ((maskRow[px] >> 24) & 0xFF) >= 128)
-                    {
-                        const int tx =
-                            separable
-                                ? sampleColumns_[px - minX]
-                                : std::max(0, std::min(texW_1, (int)(tu_row * texW_1 + 0.5f)));
-                        const int ty =
-                            separable
-                                ? rowY
-                                : std::max(0, std::min(texH_1, (int)(tv_row * texH_1 + 0.5f)));
-                        ColorRGBA src = texData[(size_t)ty * texW + tx];
-                        if (modulated)
-                        {
-                            auto mul = [](uint8_t c, float m) -> uint8_t
-                            {
-                                return static_cast<uint8_t>(std::min(255.0f, c * m + 0.5f));
-                            };
-                            src.r = mul(src.r, modulation[0]);
-                            src.g = mul(src.g, modulation[1]);
-                            src.b = mul(src.b, modulation[2]);
-                            src.a = mul(src.a, modulation[3]);
-                        }
-                        if (src.a != 0)
-                            row[px] = BlendPixels(src, row[px], blendMode, opacity, uniformColor);
-                    }
-                    if (!separable)
-                    {
-                        tu_row += du_dx;
-                        tv_row += dv_dx;
-                    }
-                }
-            }
-            f01 += df01_dy;
-            f12 += df12_dy;
-            f20 += df20_dy;
-            tu0 += du_dy;
-            tv0 += dv_dy;
-        }
+    switch (blendMode_)
+    {
+        case 0:
+            DrawMeshCore<0>(st, vertices, vertexCount, indices, indexCount);
+            break;
+        case 1:
+        case 4:
+            DrawMeshCore<1>(st, vertices, vertexCount, indices, indexCount);
+            break;
+        case 3:
+            DrawMeshCore<3>(st, vertices, vertexCount, indices, indexCount);
+            break;
+        case 17:
+        case 20:
+            DrawMeshCore<17>(st, vertices, vertexCount, indices, indexCount);
+            break;
+        case 21:
+            DrawMeshCore<21>(st, vertices, vertexCount, indices, indexCount);
+            break;
+        default:
+            DrawMeshCore<-1>(st, vertices, vertexCount, indices, indexCount);
+            break;
     }
 }
 
@@ -944,22 +1305,40 @@ void SWRenderBackend::DrawRect(
         return;
     }
 
+    const int method = layerMethod_;
+    const int opa8 = layerOpa8_;
+    const uint32_t fillColor =
+        ((uint32_t)(layerColor_[3] * 255.0f + 0.5f) << 24) |
+        ((uint32_t)(layerColor_[2] * 255.0f + 0.5f) << 16) |
+        ((uint32_t)(layerColor_[1] * 255.0f + 0.5f) << 8) |
+        ((uint32_t)(layerColor_[0] * 255.0f + 0.5f));
+
+    const int count = x1 - x0;
+    // 纯色填充与源纹理无关，直接按行填充。
+    if (method == BM_FILL)
+    {
+        for (int py = y0; py < y1; ++py)
+            std::fill_n(dst + (size_t)py * width + x0, count, fillColor);
+        currentTarget_->opaque = fillsOpaqueTarget;
+        return;
+    }
+
     // 采样：texel 中心映射（与 DrawMesh 的 (int)(tu * texW_1 + 0.5f) 一致）
     const int texW_1 = texW - 1, texH_1 = texH - 1;
     // Horizontal sampling is independent of the destination row.
-    sampleColumns_.resize(x1 - x0);
+    sampleColumns_.resize(count);
+    bool colsIdentity = true;
     for (int px = x0; px < x1; ++px)
     {
         const float tx = ((float)px - x + 0.5f) / w;
         const int sx = (int)((u0 + (u1 - u0) * tx) * texW_1 + 0.5f);
-        sampleColumns_[px - x0] = std::max(0, std::min(texW_1, sx));
+        const int col = std::max(0, std::min(texW_1, sx));
+        sampleColumns_[px - x0] = col;
+        colsIdentity &= (col == px);
     }
-    const uint32_t fillColor = ((uint32_t)(layerColor_[3] * 255.0f + 0.5f) << 24) |
-                               ((uint32_t)(layerColor_[2] * 255.0f + 0.5f) << 16) |
-                               ((uint32_t)(layerColor_[1] * 255.0f + 0.5f) << 8) |
-                               ((uint32_t)(layerColor_[0] * 255.0f + 0.5f));
+    const int* cols = sampleColumns_.data();
 
-    for (int py = y0; py < y1; py++)
+    auto rowSy = [&](int py) -> int
     {
         float ty = ((float)py - y + 0.5f) / h;
         int sy = (int)((v0 + (v1 - v0) * ty) * texH_1 + 0.5f);
@@ -967,20 +1346,210 @@ void SWRenderBackend::DrawRect(
             sy = 0;
         else if (sy > texH_1)
             sy = texH_1;
-        uint32_t* row = dst + (size_t)py * width;
-        const uint32_t* texRow = texData + (size_t)sy * texW;
-        if (layerMethod_ == BM_COPY)
+        return sy;
+    };
+
+    // 1:1 全屏映射检测：整幅同尺寸贴图贴到同尺寸目标时，省去逐像素列索引
+    // 与行坐标换算（结果与通用路径逐位相同，已逐列/逐行验证映射为恒等）。
+    bool identityMap = false;
+    if (colsIdentity && texData != dst && x0 == 0 && y0 == 0 && x1 == width && y1 == height &&
+        texW == width && texH == height)
+    {
+        identityMap = true;
+        for (int py = 0; py < height; ++py)
         {
-            for (int px = x0; px < x1; ++px)
-                row[px] = texRow[sampleColumns_[px - x0]];
+            if (rowSy(py) != py)
+            {
+                identityMap = false;
+                break;
+            }
         }
-        else
-            for (int px = x0; px < x1; ++px)
-                row[px] = LayerBlendPixel(layerMethod_, texRow[sampleColumns_[px - x0]], row[px],
-                                          layerOpa8_, fillColor);
+    }
+
+    switch (method)
+    {
+        case iTVPRenderBackend::BM_ALPHA:
+        {
+            if (identityMap)
+            {
+                if (sourceOpaque && opa8 == 255)
+                {
+                    // 全不透明源 + 全不透明度：sopa 恒为 (255 * 255) >> 8 = 254。
+                    for (int py = 0; py < height; ++py)
+                    {
+                        const uint32_t* __restrict srcRow = texData + (size_t)py * texW;
+                        uint32_t* __restrict dstRow = dst + (size_t)py * width;
+                        for (int i = 0; i < count; ++i)
+                            dstRow[i] = tvpsw::LerpPixel4(dstRow[i], srcRow[i], 254u);
+                    }
+                }
+                else
+                {
+                    uint8_t sopaLut[256];
+                    for (int a = 0; a < 256; ++a)
+                        sopaLut[a] = (uint8_t)((a * opa8) >> 8);
+                    for (int py = 0; py < height; ++py)
+                    {
+                        const uint32_t* __restrict srcRow = texData + (size_t)py * texW;
+                        uint32_t* __restrict dstRow = dst + (size_t)py * width;
+                        for (int i = 0; i < count; ++i)
+                        {
+                            const uint32_t s = srcRow[i];
+                            dstRow[i] = tvpsw::LerpPixel4(dstRow[i], s, sopaLut[s >> 24]);
+                        }
+                    }
+                }
+                break;
+            }
+            uint8_t sopaLut[256];
+            for (int a = 0; a < 256; ++a)
+                sopaLut[a] = (uint8_t)((a * opa8) >> 8);
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                {
+                    const uint32_t s = texRow[cols[i]];
+                    row[i] = tvpsw::LerpPixel4(row[i], s, sopaLut[s >> 24]);
+                }
+            }
+            break;
+        }
+        case iTVPRenderBackend::BM_CONSTALPHA:
+        {
+            const uint32_t o = (uint32_t)opa8;
+            if (identityMap)
+            {
+                for (int py = 0; py < height; ++py)
+                {
+                    const uint32_t* __restrict srcRow = texData + (size_t)py * texW;
+                    uint32_t* __restrict dstRow = dst + (size_t)py * width;
+                    for (int i = 0; i < count; ++i)
+                        dstRow[i] = tvpsw::LerpPixel4(dstRow[i], srcRow[i], o);
+                }
+                break;
+            }
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                    row[i] = tvpsw::LerpPixel4(row[i], texRow[cols[i]], o);
+            }
+            break;
+        }
+        case iTVPRenderBackend::BM_ADD_RM:
+        {
+            uint8_t scaled[256];
+            for (int c = 0; c < 256; ++c)
+                scaled[c] = (uint8_t)((c * opa8) >> 8);
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                {
+                    const uint32_t s = texRow[cols[i]];
+                    const int d = (int)row[i];
+                    row[i] = tvpsw::ClampAdd8((d & 0xff) + scaled[s & 0xff]) |
+                             (tvpsw::ClampAdd8(((d >> 8) & 0xff) + scaled[(s >> 8) & 0xff]) << 8) |
+                             (tvpsw::ClampAdd8(((d >> 16) & 0xff) + scaled[(s >> 16) & 0xff])
+                              << 16) |
+                             (uint32_t)(d & 0xff000000u);
+                }
+            }
+            break;
+        }
+        case iTVPRenderBackend::BM_SUB:
+        {
+            uint8_t inv[256];
+            for (int c = 0; c < 256; ++c)
+                inv[c] = (uint8_t)(255 - (((255 - c) * opa8) >> 8));
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                {
+                    const uint32_t s = texRow[cols[i]];
+                    const uint32_t d = row[i];
+                    row[i] = tvpsw::ClampSub8((int)(d & 0xff) - inv[s & 0xff]) |
+                             (tvpsw::ClampSub8((int)((d >> 8) & 0xff) - inv[(s >> 8) & 0xff]) << 8) |
+                             (tvpsw::ClampSub8((int)((d >> 16) & 0xff) - inv[(s >> 16) & 0xff])
+                              << 16) |
+                             (tvpsw::ClampSub8((int)(d >> 24) - (int)(s >> 24)) << 24);
+                }
+            }
+            break;
+        }
+        case iTVPRenderBackend::BM_MUL_RM:
+        case iTVPRenderBackend::BM_MUL_HDA:
+        {
+            const bool holdAlpha = method == iTVPRenderBackend::BM_MUL_HDA;
+            uint8_t inv[256];
+            for (int c = 0; c < 256; ++c)
+                inv[c] = (uint8_t)(255 - (((255 - c) * opa8) >> 8));
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                {
+                    const uint32_t s = texRow[cols[i]];
+                    const uint32_t d = row[i];
+                    uint32_t rgb =
+                        (uint32_t)(((int)(d & 0xff) * inv[s & 0xff]) >> 8) |
+                        ((uint32_t)(((int)((d >> 8) & 0xff) * inv[(s >> 8) & 0xff]) >> 8) << 8) |
+                        ((uint32_t)(((int)((d >> 16) & 0xff) * inv[(s >> 16) & 0xff]) >> 8) << 16);
+                    if (holdAlpha)
+                        rgb |= (d & 0xff000000u);
+                    row[i] = rgb;
+                }
+            }
+            break;
+        }
+        case iTVPRenderBackend::BM_COPYCOLOR:
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                    row[i] = (row[i] & 0xff000000u) | (texRow[cols[i]] & 0x00ffffffu);
+            }
+            break;
+        case iTVPRenderBackend::BM_COPYOPAQUE:
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                    row[i] = texRow[cols[i]] | 0xff000000u;
+            }
+            break;
+        case iTVPRenderBackend::BM_COPYMASK:
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                    row[i] = (row[i] & 0x00ffffffu) | (texRow[cols[i]] & 0xff000000u);
+            }
+            break;
+        case iTVPRenderBackend::BM_COPY:
+        default:
+            for (int py = y0; py < y1; py++)
+            {
+                const uint32_t* texRow = texData + (size_t)rowSy(py) * texW;
+                uint32_t* row = dst + (size_t)py * width + x0;
+                for (int i = 0; i < count; i++)
+                    row[i] = texRow[cols[i]];
+            }
+            break;
     }
     currentTarget_->opaque = fillsOpaqueTarget;
 }
+
 } // namespace krkr
 
 //---------------------------------------------------------------------------

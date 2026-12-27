@@ -6,6 +6,41 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake_core.txt)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake_environ.txt)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake_plugins.txt)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake_tjs2.txt)
+
+# tvpgl SIMD 后端：x86/x64 的 AVX2 内核单独以 -mavx2 编译（其余目标文件保持基线指令集），
+# 运行时由 TVPGL_ApplySimdDispatch() 检测 CPU 后再启用；ARM NEON 内核在 aarch64 默认启用，
+# armeabi-v7a 追加 -mfpu=neon。其余架构上对应源文件编译为空。
+set(TVPGL_X86_SIMD OFF)
+if(ANDROID)
+    if(ANDROID_ABI MATCHES "x86")
+        set(TVPGL_X86_SIMD ON)
+    endif()
+elseif(EMSCRIPTEN)
+elseif(IOS)
+    if(CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+        set(TVPGL_X86_SIMD ON)
+    endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|X86_64|i[3-6]86|x86)$")
+    set(TVPGL_X86_SIMD ON)
+elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR STREQUAL "")
+    # Windows 本地构建（MSVC/MinGW）未显式设置 CMAKE_SYSTEM_PROCESSOR
+    if(NOT CMAKE_GENERATOR_PLATFORM MATCHES "ARM|arm")
+        set(TVPGL_X86_SIMD ON)
+    endif()
+endif()
+if(TVPGL_X86_SIMD)
+    if(MSVC)
+        set_source_files_properties(${KRKRSDL_CORE_PATH}/render/gl/tvpgl_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(${KRKRSDL_CORE_PATH}/render/gl/tvpgl_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
+endif()
+if(ANDROID AND ANDROID_ABI MATCHES "armeabi-v7a")
+    set_source_files_properties(${KRKRSDL_CORE_PATH}/render/gl/tvpgl_neon.cpp
+        PROPERTIES COMPILE_OPTIONS "-mfpu=neon")
+endif()
 set(KRKRSDL_SRC
     ${KRKRSDL_CORE_SRC}
     ${KRKRSDL_ENVIRON_SRC}
